@@ -133,3 +133,42 @@ Calibrated against `large_continuous_frontend_params.mean_stddev` (`speech_activ
 ### Phase 2: Pure-C Zero-Dependency Engine (`libconch`)
 * **Offline Compiler (`export_conch.py` $\rightarrow$ `conch_en_us.bin`):** Strip shape boilerplate, pre-pack symmetric `int8` weights (`zero_point == 0`) with aligned per-channel `float32` scales, hoist `joint_posterior` `am_proj (384->512)` & `lm_proj (320->512)` (sharing `512->4100` with `joint_aux`), drop `Op#18 SOFTMAX`, precompute Pass-1 sinusoidal `PosEmb` table and Pass-2 relative pos-emb tables (`[8,80,23/26]`).
 * **Runtime Arena & Minimal Kernels:** Single `mmap()` weights + fixed arena with ring buffers for all 55 Pass-1 and 58 Pass-2 states. Core kernels: `gemm_f32_i8` (AVX2/VNNI/NEON `sdot`), `layernorm_f32`, **`causal_groupnorm2_f32`**, `silu_f32`/`tanh_f32`/`softmax_f32`/`log_softmax_f32`, `dwconv1d_causal_ring_f32`, `mhsa_ring_f32` (`d=64` Pass-1, `d=80` rel-pos Pass-2), `pool_downsample_2x_f32`, `embed_lookup_i8_f32`.
+
+---
+
+## 6. C Engine Efficiency & Optimization Playbook (Phase 1 & Phase 2)
+
+Because the entire active model set fits in RAM/L3 (~150–200 MB), the C engine optimizes **streaming latency, cache locality, and quantized GEMM throughput** rather than SSD streaming.
+
+### A. Offline Graph Compiler (`export_conch.py` $\rightarrow$ `conch_en_us.bin`)
+Do not parse `.tflite` FlatBuffers at runtime. Convert all models offline into a single **64-byte-aligned, `mmap()`-ready binary blob**:
+1. **Zero-copy buffer alignment:** Pre-align every weight tensor to 64 bytes (fixing the unaligned-buffer heap copies seen in TFLite on models like `ONDEVICE_langid.tflite`).
+2. **Strip TFLite boilerplate:** Remove dynamic shape plumbing (`SHAPE`, `PACK`, `STRIDED_SLICE`, `RANGE`, `FILL`, `EXPAND_DIMS`, `DELEGATE`), pre-resolve lexicographical `Placeholder` state permutations (`ONDEVICE_langid`, `DIARIZATION_speakerid`), unmask `0x1a` XOR files (`SODA_LARGE_DICTATION_EP_UNIFIED_FRONTEND`, `SODA_V2_*`), and flatten `large.syms.compact` (`MARISA` + `u16[4096]` perm) into a flat 4096-entry string table.
+3. **Exploit symmetric `int8` (`zero_point == 0` everywhere):** Every quantized weight has `zero_point == 0` (verified across all models). Inner dot-product loops need **zero** asymmetric offset corrections (`sum(a) * zp_w`), saving instructions and registers per tile.
+4. **Pre-repack `int8` weights into SIMD cache tiles:** Transpose/pack `FULLY_CONNECTED` weight matrices into `[N/tile, K/4, tile, 4]` cache-friendly tiles for `AVX2` / `AVX-512 VNNI` or `ARM NEON sdot` alongside aligned per-channel `float32` scales.
+5. **Graph fusions & dead-op elimination:**
+   * **Hoist Joint projections:** Split `joint_posterior` into `am_proj (384 -> 512)` (runs **1× per encoder frame**) and `lm_proj (320 -> 512)` (runs **1× per unique beam prefix**). Share the `lm_proj` / `512 -> 4100` head across `joint_posterior`, `joint_prior`, and **`joint_aux`** (verified identical `512 -> 4100` weights — emit `aux[4]` for free without running a separate model).
+   * **Eliminate `Op#18 SOFTMAX` $\rightarrow$ `log()` round-trip:** Emit HAT log-probs directly from `Op#17` (`tanh -> logits -> split -> softplus/log_softmax`).
+   * **Precompute static positional tables:** Precompute Pass-1 sinusoidal `PosEmb` `[cos, sin]` lookup tables (no per-layer RoPE math needed in Pass-1!) and Pass-2 `cascaded_encoder` relative positional embeddings (`[8, 80, 23]` / `[8, 80, 26]`).
+
+### B. Runtime Memory & Minimal Kernel Architecture (`libconch`)
+* **Zero runtime heap allocations:** One read-only `mmap()` weight mapping + one pre-allocated arena containing ping-pong layer activation scratchpads and **fixed circular ring buffers for all Conformer states** (55 states in `encoder`, 58 in `cascaded_encoder`, 29 in `VOICE_CLEANER`), eliminating per-frame `memcpy` of K/V/DWConv caches.
+* **Only ~12 primitives cover 100% of all models:**
+  1. `gemm_f32_i8`: On-the-fly row quantization of `float32` activations to `int8` + integer dot-product (`AVX2`/`VNNI`/`NEON sdot`), falling back to `f32` FMA for small projections.
+  2. `layernorm_f32` & **`causal_groupnorm2_f32`**: Streaming 2-group norm (`[1,1,1,1]` count + 2×`[1,1,2,1]` sum/sqdiff accumulators in `lconv`), running incrementally in `O(C)` per frame.
+  3. `silu_f32`, `tanh_f32`, `softmax_f32`, `log_softmax_f32`.
+  4. `dwconv1d_causal_ring_f32` (`kernel=15`, `stride=1`).
+  5. `mhsa_ring_f32` (`8` heads: `d=64` causal in Pass-1, `d=80` with relative-pos bias in Pass-2).
+  6. `pool_downsample_2x_f32` (`MAX_POOL_2D` + `AVERAGE_POOL_2D`).
+  7. `embed_lookup_i8_f32` (dequantize `int8` rows on lookup).
+
+### C. Algorithmic, Threading & Scheduling Speedups
+1. **Chunked Conformer execution (`T=4` or `T=8`):** Converts `FULLY_CONNECTED` GEMVs into compute-dense GEMMs across time steps. Verified in TFLite benchmarks: `T=4` yielded **2.4× speedup** in Pass-1 (`84.1× RT`) and **2.5× speedup** in Pass-2 (`65.2× RT`). Use `T=1` (`60 ms`) for lowest-latency Pass-1 live partials, and **`T=4` or `T=8` for Pass-2** (especially in burst-at-flush mode).
+2. **Two-entry `(y_{u-2}, y_{u-1})` Decoder + JointLM + Prior hash cache:** Caching `(prev, curr) -> (dec_out[320], lm_proj[512], log_prior[4095])` eliminates ~80–90% of decoder, joint-LM, and prior computation across blank frames.
+3. **Exact `best_b` beam pruning + Fast Blank Skip:** Prune inner `A` expansions strictly against `max(best_a, best_b) - beam_width` (never against `best_a` alone, which causes `max_sym` runaway loops on silence frames). When the top beam already has $P(\text{blank}) > 0.995$, skip inner expansions immediately (1 joint eval instead of 40–135).
+4. **Batched beam head (`batch = B`):** Evaluate all `B` active beam expansions simultaneously in a single `gemm` call (`[B, 512] x [512, 4100]`) so the `8.4 MB` output matrix is streamed from RAM/L3 **once per frame**, not `B` times.
+5. **Single-threaded micro-ops (eliminate XNNPACK threadpool spin):** Never attach multi-thread worker pools to `[1, 384]`/`[1, 512]` decoder, joint, prior, or EP calls — futex/busy-wait synchronization burns multiple CPU cores on ~100 µs ops. Run micro-ops on **1 thread** and reserve multi-threading strictly for large chunked Conformer layers or Pass-2 background execution.
+6. **VAD-gated execution & shared single-pass DSP:**
+   * When idle: run **zero** Conformer/Decoder inference (only DC-removed RMS VAD + `~420 ms` PCM pre-roll ring buffer, keeping idle CPU near `0%`).
+   * Share **one** `512`-pt FFT + `128`-mel (`raw_512`) pass across `VOICE_CLEANER`, `SODA_speakerid`, `DIARIZATION_speakerid`, `LangID` (VAD-gated), `SCD`, `UnifiedEP`, and ASR `encoder`.
+7. **Dual-thread / Deferred Pass-2 schedule:** Thread 1 runs Pass-1 (`60 ms` steps) for instant partials; Thread 2 runs `cascaded_encoder` (`T=4` or utterance-end burst with 15-frame zero flush) + Pass-2 + `rank_candidates_acoustic` for final hypotheses.
