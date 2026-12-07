@@ -1,0 +1,437 @@
+#define _POSIX_C_SOURCE 200809L
+#include "conch.h"
+#include "beam.h"
+#include "dsp.h"
+#include "engine.h"
+#include "vocab.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+
+#define LOOKAHEAD_FRAMES 15
+#define TEXT_BUF_CAP     8192
+
+typedef struct {
+    float* data;
+    int rows;
+    int cap;
+    int dim;
+} fmat_buf_t;
+
+static int fmat_append(fmat_buf_t* m, const float* src, int n_rows) {
+    if (n_rows <= 0) return 0;
+    if (m->rows + n_rows > m->cap) {
+        int ncap = m->cap ? m->cap * 2 : 256;
+        while (ncap < m->rows + n_rows) ncap *= 2;
+        float* nd = (float*)realloc(m->data, (size_t)ncap * (size_t)m->dim * sizeof(float));
+        if (!nd) return -1;
+        m->data = nd;
+        m->cap = ncap;
+    }
+    memcpy(m->data + (size_t)m->rows * m->dim, src, (size_t)n_rows * (size_t)m->dim * sizeof(float));
+    m->rows += n_rows;
+    return 0;
+}
+
+struct conch {
+    conch_config_t cfg;
+    conch_dsp_t dsp;
+    conch_vocab_t vocab;
+    conch_engine_t* eng;
+    conch_beam_t beam1;
+    conch_beam_t beam2;
+
+    bool pass2_ran_live;
+    int casc_seen;
+    fmat_buf_t ef1_hist;
+    fmat_buf_t casc_frames;
+
+    float ep_probs[4];
+    float last_aux[4];
+    bool has_aux;
+
+    /* Reusable scratch buffers for zero steady-state heap allocs */
+    float* scratch_raw512;
+    float* scratch_clean512;
+    float* scratch_norm512;
+    float* scratch_feat1024;
+    float* scratch_ef1;
+    float* scratch_cf;
+    int scratch_frame_cap;
+};
+
+static bool file_exists(const char* p) {
+    struct stat st;
+    return stat(p, &st) == 0;
+}
+
+static int ensure_scratch(conch_t* c, int n_raw_frames) {
+    int need = n_raw_frames + 32;
+    if (need <= c->scratch_frame_cap) return 0;
+    int ncap = need < 256 ? 256 : need;
+    free(c->scratch_raw512);
+    free(c->scratch_clean512);
+    free(c->scratch_norm512);
+    free(c->scratch_feat1024);
+    free(c->scratch_ef1);
+    free(c->scratch_cf);
+    c->scratch_raw512   = (float*)malloc((size_t)ncap * 512 * sizeof(float));
+    c->scratch_clean512 = (float*)malloc((size_t)ncap * 512 * sizeof(float));
+    c->scratch_norm512  = (float*)malloc((size_t)ncap * 512 * sizeof(float));
+    c->scratch_feat1024 = (float*)malloc((size_t)ncap * 1024 * sizeof(float));
+    c->scratch_ef1      = (float*)malloc((size_t)ncap * 384 * sizeof(float));
+    c->scratch_cf       = (float*)malloc((size_t)ncap * 384 * sizeof(float));
+    if (!c->scratch_raw512 || !c->scratch_clean512 || !c->scratch_norm512 ||
+        !c->scratch_feat1024 || !c->scratch_ef1 || !c->scratch_cf) {
+        c->scratch_frame_cap = 0;
+        return -1;
+    }
+    c->scratch_frame_cap = ncap;
+    return 0;
+}
+
+conch_config_t conch_config_default(const char* model_dir) {
+    return (conch_config_t){
+        .model_dir = model_dir,
+        .vocab_path = NULL,
+        .mode = CONCH_MODE_CONTINUOUS,
+        .domain_id = 0,
+        .enc1_chunk_t = 1,
+        .casc_chunk_t = 0,
+        .enc_threads = 1,
+        .use_enhancer = -1,
+        .use_rescore = true,
+        .use_ep = false,
+        .spoken_punct = false,
+        .prior_w_pass2 = 0.26f,
+        .ac_weight = 1.0f,
+        .lm_weight = 0.15f,
+    };
+}
+
+conch_t* conch_create(const conch_config_t* cfg) {
+    conch_t* c = (conch_t*)calloc(1, sizeof(*c));
+    if (!c) return NULL;
+    c->cfg = *cfg;
+    if (c->cfg.domain_id <= 0) {
+        c->cfg.domain_id = (c->cfg.mode == CONCH_MODE_CONTINUOUS) ? 2 : 1;
+    }
+    bool enh = (c->cfg.use_enhancer < 0)
+        ? (c->cfg.mode != CONCH_MODE_CONTINUOUS)
+        : (c->cfg.use_enhancer > 0);
+
+    char e2e_dir[1024], p[1280];
+    snprintf(e2e_dir, sizeof(e2e_dir), "%s/endtoendmodel", c->cfg.model_dir);
+    if (!file_exists(e2e_dir)) snprintf(e2e_dir, sizeof(e2e_dir), "%s", c->cfg.model_dir);
+
+    const char* cmvn_name = (c->cfg.mode == CONCH_MODE_CONTINUOUS)
+        ? "large_continuous_frontend_params.mean_stddev"
+        : "large_short_frontend_params.mean_stddev";
+    snprintf(p, sizeof(p), "%s/%s", e2e_dir, cmvn_name);
+    if (conch_dsp_init(&c->dsp, p) != 0) {
+        fprintf(stderr, "conch: failed to load CMVN stats: %s\n", p);
+        goto fail;
+    }
+
+    if (c->cfg.vocab_path) {
+        snprintf(p, sizeof(p), "%s", c->cfg.vocab_path);
+    } else {
+        const char* vname = (c->cfg.mode == CONCH_MODE_NATCON)
+            ? "large_natcon.vocab.bin" : "large.vocab.bin";
+        snprintf(p, sizeof(p), "%s/%s", e2e_dir, vname);
+    }
+    if (conch_vocab_load(&c->vocab, p) != 0) {
+        fprintf(stderr, "conch: failed to load vocab: %s (run tools/export_vocab.py)\n", p);
+        goto fail;
+    }
+
+    conch_engine_opts_t eopts = {
+        .model_dir = c->cfg.model_dir,
+        .domain_id = c->cfg.domain_id,
+        .enc1_chunk_t = c->cfg.enc1_chunk_t,
+        .casc_chunk_t = c->cfg.casc_chunk_t > 0 ? c->cfg.casc_chunk_t : c->cfg.enc1_chunk_t,
+        .enc_threads = c->cfg.enc_threads,
+        .use_enhancer = enh,
+        .use_rescore = c->cfg.use_rescore,
+        .use_ep = c->cfg.use_ep,
+        .use_joint_aux = (c->cfg.mode == CONCH_MODE_NATCON),
+    };
+    c->eng = conch_engine_create(&eopts);
+    if (!c->eng) {
+        fprintf(stderr, "conch: failed to initialize TFLite models from %s\n", c->cfg.model_dir);
+        goto fail;
+    }
+
+    if (conch_beam_init(&c->beam1, 4, 5.0f, 6, 0.0f,
+                        c->eng, conch_engine_dec1, NULL, conch_engine_joint1) != 0) goto fail;
+    if (conch_beam_init(&c->beam2, 9, 7.0f, 8, c->cfg.prior_w_pass2,
+                        c->eng, conch_engine_dec2, conch_engine_prior2, conch_engine_joint2) != 0) goto fail;
+
+    c->ef1_hist.dim = 384;
+    c->casc_frames.dim = 384;
+    if (ensure_scratch(c, 256) != 0) goto fail;
+    conch_reset(c);
+    return c;
+
+fail:
+    conch_destroy(c);
+    return NULL;
+}
+
+void conch_destroy(conch_t* c) {
+    if (!c) return;
+    conch_beam_free(&c->beam1);
+    conch_beam_free(&c->beam2);
+    conch_engine_destroy(c->eng);
+    conch_vocab_free(&c->vocab);
+    free(c->ef1_hist.data);
+    free(c->casc_frames.data);
+    free(c->scratch_raw512);
+    free(c->scratch_clean512);
+    free(c->scratch_norm512);
+    free(c->scratch_feat1024);
+    free(c->scratch_ef1);
+    free(c->scratch_cf);
+    free(c);
+}
+
+void conch_reset(conch_t* c) {
+    conch_dsp_reset(&c->dsp);
+    conch_engine_reset(c->eng);
+    conch_beam_reset(&c->beam1);
+    conch_beam_reset(&c->beam2);
+    c->pass2_ran_live = false;
+    c->casc_seen = 0;
+    c->ef1_hist.rows = 0;
+    c->casc_frames.rows = 0;
+    c->has_aux = false;
+    c->ep_probs[0] = 0.0f; c->ep_probs[1] = 1.0f; c->ep_probs[2] = 0.0f; c->ep_probs[3] = 0.0f;
+}
+
+static int consume_cascaded(conch_t* c, const float* cf, int n_cf) {
+    if (n_cf <= 0) return 0;
+    if (c->casc_seen < LOOKAHEAD_FRAMES) {
+        int skip = LOOKAHEAD_FRAMES - c->casc_seen;
+        if (skip > n_cf) skip = n_cf;
+        c->casc_seen += skip;
+        cf += (size_t)skip * 384;
+        n_cf -= skip;
+    }
+    if (n_cf <= 0) return 0;
+    if (fmat_append(&c->casc_frames, cf, n_cf) != 0) return -1;
+    return conch_beam_step_frames(&c->beam2, cf, n_cf);
+}
+
+static int decode_best(const conch_beam_t* b, const conch_vocab_t* v, bool punct,
+                       char* out, size_t cap) {
+    if (!out || cap == 0) return 0;
+    int32_t ids[2048];
+    int n = conch_beam_get_tokens(b, 0, ids, 2048);
+    conch_vocab_decode(v, ids, n, false, punct, out, cap);
+    return 0;
+}
+
+int conch_accept_pcm_f32(conch_t* c, const float* pcm, int n_samples, bool run_pass2,
+                         char* out_p1, size_t p1_cap, char* out_p2, size_t p2_cap) {
+    int max_raw = (n_samples / CONCH_DSP_FRAME_STEP + 4) / 3 + 4;
+    if (ensure_scratch(c, max_raw) != 0) return -1;
+
+    int n_raw = conch_dsp_process_raw512(&c->dsp, pcm, n_samples, c->scratch_raw512, NULL, max_raw);
+    if (n_raw <= 0) return 0;
+
+    const float* mel_asr = c->scratch_raw512;
+    int n_mel = n_raw;
+    if (c->cfg.use_enhancer != 0) {
+        int ne = conch_engine_enhancer_step(c->eng, c->scratch_raw512, n_raw, c->scratch_clean512);
+        if (ne < 0) return -1;
+        if (ne > 0) { mel_asr = c->scratch_clean512; n_mel = ne; }
+        else if (c->cfg.mode != CONCH_MODE_CONTINUOUS || c->cfg.use_enhancer > 0) {
+            /* Enhancer buffers odd frames until next pair */
+            n_mel = 0;
+        }
+    }
+
+    int n_feat = 0;
+    if (n_mel > 0) {
+        n_feat = conch_dsp_normalize_and_stack(&c->dsp, mel_asr, n_mel, c->scratch_norm512, c->scratch_feat1024);
+        if (c->cfg.use_ep) {
+            conch_engine_ep_step(c->eng, c->scratch_norm512, n_mel, c->ep_probs);
+        }
+    }
+
+    int updated = 0;
+    if (n_feat > 0) {
+        int n_ef1 = conch_engine_enc1_step(c->eng, c->scratch_feat1024, n_feat, c->scratch_ef1);
+        if (n_ef1 < 0) return -1;
+        if (n_ef1 > 0) {
+            updated = 1;
+            if (conch_beam_step_frames(&c->beam1, c->scratch_ef1, n_ef1) != 0) return -1;
+            if (c->cfg.mode == CONCH_MODE_NATCON) {
+                int32_t ct, pt;
+                conch_beam_best_state(&c->beam1, &ct, &pt);
+                if (conch_engine_joint_aux(c->eng, c->scratch_ef1 + (size_t)(n_ef1 - 1) * 384,
+                                           ct, pt, c->last_aux) == 0) {
+                    c->has_aux = true;
+                }
+            }
+            if (!run_pass2) {
+                if (fmat_append(&c->ef1_hist, c->scratch_ef1, n_ef1) != 0) return -1;
+            } else {
+                c->pass2_ran_live = true;
+                int n_cf = conch_engine_casc_step(c->eng, c->scratch_ef1, n_ef1, c->scratch_cf);
+                if (n_cf < 0 || consume_cascaded(c, c->scratch_cf, n_cf) != 0) return -1;
+            }
+        }
+    }
+
+    if (updated) {
+        if (out_p1 && p1_cap) decode_best(&c->beam1, &c->vocab, c->cfg.spoken_punct, out_p1, p1_cap);
+        if (out_p2 && p2_cap) {
+            if (run_pass2) decode_best(&c->beam2, &c->vocab, c->cfg.spoken_punct, out_p2, p2_cap);
+            else out_p2[0] = '\0';
+        }
+    }
+    return updated;
+}
+
+int conch_accept_pcm_s16(conch_t* c, const int16_t* pcm, int n_samples, bool run_pass2,
+                         char* out_p1, size_t p1_cap, char* out_p2, size_t p2_cap) {
+    float buf[4096];
+    int any_upd = 0;
+    for (int off = 0; off < n_samples; off += 4096) {
+        int n = n_samples - off;
+        if (n > 4096) n = 4096;
+        for (int i = 0; i < n; i++) buf[i] = (float)pcm[off + i];
+        int rc = conch_accept_pcm_f32(c, buf, n, run_pass2, out_p1, p1_cap, out_p2, p2_cap);
+        if (rc < 0) return -1;
+        if (rc > 0) any_upd = 1;
+    }
+    return any_upd;
+}
+
+int conch_flush(conch_t* c, conch_result_t* out) {
+    memset(out, 0, sizeof(*out));
+    float tail_feat[4 * 1024];
+    int n_tail = 0;
+
+    float cl_rem[2 * 512];
+    int n_cl = conch_engine_enhancer_flush(c->eng, cl_rem);
+    if (n_cl > 0) {
+        float norm_rem[2 * 512];
+        int nf = conch_dsp_normalize_and_stack(&c->dsp, cl_rem, n_cl, norm_rem, tail_feat);
+        if (c->cfg.use_ep) conch_engine_ep_step(c->eng, norm_rem, n_cl, c->ep_probs);
+        n_tail += nf;
+    }
+    n_tail += conch_dsp_flush_1024(&c->dsp, tail_feat + (size_t)n_tail * 1024);
+
+    float ef1_tail[64 * 384];
+    int n_ef1_tail = 0;
+    if (n_tail > 0) {
+        int n = conch_engine_enc1_step(c->eng, tail_feat, n_tail, ef1_tail);
+        if (n < 0) return -1;
+        n_ef1_tail += n;
+    }
+    {
+        int n = conch_engine_enc1_flush(c->eng, ef1_tail + (size_t)n_ef1_tail * 384);
+        if (n < 0) return -1;
+        n_ef1_tail += n;
+    }
+
+    if (n_ef1_tail > 0) {
+        if (conch_beam_step_frames(&c->beam1, ef1_tail, n_ef1_tail) != 0) return -1;
+        if (c->cfg.mode == CONCH_MODE_NATCON) {
+            int32_t ct, pt;
+            conch_beam_best_state(&c->beam1, &ct, &pt);
+            if (conch_engine_joint_aux(c->eng, ef1_tail + (size_t)(n_ef1_tail - 1) * 384,
+                                       ct, pt, c->last_aux) == 0) {
+                c->has_aux = true;
+            }
+        }
+        if (!c->pass2_ran_live) {
+            if (fmat_append(&c->ef1_hist, ef1_tail, n_ef1_tail) != 0) return -1;
+        }
+    }
+
+    float flush_zeros[LOOKAHEAD_FRAMES * 384];
+    memset(flush_zeros, 0, sizeof(flush_zeros));
+
+    if (c->pass2_ran_live) {
+        int max_out = n_ef1_tail + LOOKAHEAD_FRAMES + 32;
+        if (ensure_scratch(c, max_out) != 0) return -1;
+        if (n_ef1_tail > 0) {
+            int nc = conch_engine_casc_step(c->eng, ef1_tail, n_ef1_tail, c->scratch_cf);
+            if (nc < 0 || consume_cascaded(c, c->scratch_cf, nc) != 0) return -1;
+        }
+        int nz = conch_engine_casc_step(c->eng, flush_zeros, LOOKAHEAD_FRAMES, c->scratch_cf);
+        if (nz < 0 || consume_cascaded(c, c->scratch_cf, nz) != 0) return -1;
+        int nf = conch_engine_casc_flush(c->eng, c->scratch_cf);
+        if (nf < 0 || consume_cascaded(c, c->scratch_cf, nf) != 0) return -1;
+    } else if (c->ef1_hist.rows > 0) {
+        if (fmat_append(&c->ef1_hist, flush_zeros, LOOKAHEAD_FRAMES) != 0) return -1;
+        if (ensure_scratch(c, c->ef1_hist.rows + 32) != 0) return -1;
+        int nc = conch_engine_casc_step(c->eng, c->ef1_hist.data, c->ef1_hist.rows, c->scratch_cf);
+        if (nc < 0 || consume_cascaded(c, c->scratch_cf, nc) != 0) return -1;
+        int nf = conch_engine_casc_flush(c->eng, c->scratch_cf);
+        if (nf < 0 || consume_cascaded(c, c->scratch_cf, nf) != 0) return -1;
+    }
+
+    char p1_buf[TEXT_BUF_CAP], p2_buf[TEXT_BUF_CAP], fin_buf[TEXT_BUF_CAP];
+    decode_best(&c->beam1, &c->vocab, c->cfg.spoken_punct, p1_buf, sizeof(p1_buf));
+    decode_best(&c->beam2, &c->vocab, c->cfg.spoken_punct, p2_buf, sizeof(p2_buf));
+    snprintf(fin_buf, sizeof(fin_buf), "%s", p2_buf[0] ? p2_buf : p1_buf);
+
+    if (c->cfg.use_rescore && c->beam2.n_hyps > 1 && c->casc_frames.rows > 0) {
+        int K = c->beam2.n_hyps > 8 ? 8 : c->beam2.n_hyps;
+        int32_t* seqs[8] = {0};
+        int lens[8] = {0};
+        const int32_t* ptrs[8] = {0};
+        for (int i = 0; i < K; i++) {
+            int len = c->beam2.nodes[c->beam2.hyps[i].node_id].len;
+            lens[i] = len;
+            seqs[i] = (int32_t*)malloc((size_t)(len > 0 ? len : 1) * sizeof(int32_t));
+            if (seqs[i] && len > 0) conch_beam_get_tokens(&c->beam2, i, seqs[i], len);
+            ptrs[i] = seqs[i];
+        }
+        float ac_sc[8], lm_sc[8];
+        if (conch_engine_rescore(c->eng, c->casc_frames.data, c->casc_frames.rows,
+                                 ptrs, lens, K, ac_sc, lm_sc) == 0) {
+            int best_i = 0;
+            float best_tot = -1e30f;
+            for (int i = 0; i < K; i++) {
+                float tot = c->beam2.hyps[i].score + c->cfg.ac_weight * ac_sc[i] + c->cfg.lm_weight * lm_sc[i];
+                if (tot > best_tot) { best_tot = tot; best_i = i; }
+            }
+            conch_vocab_decode(&c->vocab, ptrs[best_i], lens[best_i], false,
+                               c->cfg.spoken_punct, fin_buf, sizeof(fin_buf));
+        }
+        for (int i = 0; i < K; i++) free(seqs[i]);
+        if (!fin_buf[0]) snprintf(fin_buf, sizeof(fin_buf), "%s", p2_buf[0] ? p2_buf : p1_buf);
+    }
+
+    out->pass1 = strdup(p1_buf);
+    out->pass2 = strdup(p2_buf);
+    out->final_text = strdup(fin_buf);
+    if (c->cfg.use_ep) {
+        out->has_ep = true;
+        memcpy(out->ep_probs, c->ep_probs, sizeof(c->ep_probs));
+    }
+    if (c->has_aux) {
+        out->has_joint_aux = true;
+        memcpy(out->joint_aux, c->last_aux, sizeof(c->last_aux));
+    }
+    return 0;
+}
+
+void conch_result_free(conch_result_t* res) {
+    if (!res) return;
+    free(res->pass1);
+    free(res->pass2);
+    free(res->final_text);
+    memset(res, 0, sizeof(*res));
+}
+
+void conch_ep_probs(const conch_t* c, float out_probs4[4]) {
+    memcpy(out_probs4, c->ep_probs, sizeof(c->ep_probs));
+}
