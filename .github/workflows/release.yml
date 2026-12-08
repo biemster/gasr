@@ -32,17 +32,17 @@ jobs:
             strip gasr
             ls -lh gasr
           '
-          # Smoke check: binary runs natively on this arch
           ./gasr 2>&1 || true
-          mv gasr "gasr-linux-${{ matrix.arch }}"
-          sha256sum "gasr-linux-${{ matrix.arch }}" > "gasr-linux-${{ matrix.arch }}.sha256"
+          OUT="gasr-${{ github.ref_name }}-linux-${{ matrix.arch }}"
+          mv gasr "$OUT"
+          sha256sum "$OUT" > "${OUT}.sha256"
 
       - uses: actions/upload-artifact@v4
         with:
           name: gasr-${{ matrix.arch }}
           path: |
-            gasr-linux-${{ matrix.arch }}
-            gasr-linux-${{ matrix.arch }}.sha256
+            gasr-${{ github.ref_name }}-linux-${{ matrix.arch }}
+            gasr-${{ github.ref_name }}-linux-${{ matrix.arch }}.sha256
 
   release:
     needs: build

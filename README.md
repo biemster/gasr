@@ -12,10 +12,10 @@ Lightweight, standalone streaming ASR engine in C11 for the SODA `en_us` (`conch
 
 1. **Download `gasr` from [GitHub Releases](../../releases/latest):**
    ```bash
-   # x86_64
-   curl -fsSL -o gasr https://github.com/biemster/gasr/releases/latest/download/gasr-linux-amd64
-   # aarch64 / Raspberry Pi 64-bit
-   # curl -fsSL -o gasr https://github.com/biemster/gasr/releases/latest/download/gasr-linux-arm64
+   REPO="biemster/gasr"
+   TAG="$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/${REPO}/releases/latest" | awk -F/ '{print $NF}')"
+   curl -fsSL -o gasr "https://github.com/${REPO}/releases/download/${TAG}/gasr-${TAG}-linux-amd64"
+   # (or linux-arm64 for aarch64 / Raspberry Pi 64-bit)
    chmod +x gasr
    ```
 
