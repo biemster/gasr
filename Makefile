@@ -1,6 +1,5 @@
 CC       ?= cc
 ENGINE   ?= conch
-SIMD     ?= 1
 
 CFLAGS   ?= -O3 -std=c11 -Wall -Wextra -Werror=implicit-function-declaration -fPIC
 CPPFLAGS ?= -Isrc
@@ -9,12 +8,6 @@ LDFLAGS  ?=
 ifeq ($(ENGINE),conch)
   ENGINE_SRC := src/engine_conch.c
   LDLIBS     ?= -lm
-  ifeq ($(SIMD),1)
-    UNAME_M := $(shell uname -m)
-    ifeq ($(UNAME_M),x86_64)
-      CFLAGS += -mavx2 -mfma
-    endif
-  endif
 else ifeq ($(ENGINE),tflite)
   ENGINE_SRC := src/engine_tflite.c
   LDLIBS     ?= -ltensorflowlite_c -lm
@@ -30,7 +23,7 @@ endif
 
 SRCS := src/dsp.c src/vocab.c src/beam.c $(ENGINE_SRC) src/conch.c src/main.c
 OBJS := $(SRCS:src/%.c=build/$(ENGINE)/%.o)
-BIN  := conch
+BIN  := gasr
 
 .PHONY: all clean asan
 

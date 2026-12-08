@@ -1,0 +1,60 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build static musl binary (${{ matrix.arch }})
+        run: |
+          docker run --rm -v "$PWD:/work" -w /work alpine:3.20 sh -eu -c '
+            apk add --no-cache build-base
+            make clean
+            make ENGINE=conch LDFLAGS="-static"
+            strip gasr
+            ls -lh gasr
+          '
+          # Smoke check: binary runs natively on this arch
+          ./gasr 2>&1 || true
+          mv gasr "gasr-linux-${{ matrix.arch }}"
+          sha256sum "gasr-linux-${{ matrix.arch }}" > "gasr-linux-${{ matrix.arch }}.sha256"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gasr-${{ matrix.arch }}
+          path: |
+            gasr-linux-${{ matrix.arch }}
+            gasr-linux-${{ matrix.arch }}.sha256
+
+  release:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: dist/*

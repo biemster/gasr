@@ -11,9 +11,9 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#if defined(__AVX2__) && defined(__FMA__)
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
 #include <immintrin.h>
-#define CONCH_USE_AVX2 1
+#define CONCH_CAN_AVX2 1
 #elif defined(__aarch64__)
 #include <arm_neon.h>
 #define CONCH_USE_NEON 1
@@ -196,11 +196,29 @@ static void compute_row_strides(const int32_t dims[4], uint8_t ndim, size_t st[4
 }
 
 /* ---- SIMD 2x4 Register-Blocked Symmetric INT8 GEMM (zero activation quant drift) ---- */
-static void gemm_f32_i8(int M, int N, int K,
-                        const float* x, const int8_t* w,
-                        const float* scales, bool per_ch,
-                        const float* bias, bool relu, float* out) {
-#if defined(CONCH_USE_AVX2)
+static void gemm_f32_i8_scalar(int M, int N, int K,
+                               const float* x, const int8_t* w,
+                               const float* scales, bool per_ch,
+                               const float* bias, bool relu, float* out) {
+    for (int m = 0; m < M; m++) {
+        const float* xm = x + (size_t)m * K;
+        float* ym = out + (size_t)m * N;
+        for (int n = 0; n < N; n++) {
+            const int8_t* wn = w + (size_t)n * K;
+            float s = 0.0f;
+            for (int k = 0; k < K; k++) s += xm[k] * wn[k];
+            float r = s * (per_ch ? scales[n] : scales[0]) + (bias ? bias[n] : 0.0f);
+            ym[n] = (relu && r < 0.0f) ? 0.0f : r;
+        }
+    }
+}
+
+#if defined(CONCH_CAN_AVX2)
+__attribute__((target("avx2,fma")))
+static void gemm_f32_i8_avx2(int M, int N, int K,
+                             const float* x, const int8_t* w,
+                             const float* scales, bool per_ch,
+                             const float* bias, bool relu, float* out) {
     int m = 0;
     for (; m + 1 < M; m += 2) {
         const float* x0 = x + (size_t)m * K;
@@ -325,6 +343,24 @@ static void gemm_f32_i8(int M, int N, int K,
             ym[n] = (relu && r < 0.0f) ? 0.0f : r;
         }
     }
+}
+#endif
+
+static void gemm_f32_i8(int M, int N, int K,
+                        const float* x, const int8_t* w,
+                        const float* scales, bool per_ch,
+                        const float* bias, bool relu, float* out) {
+#if defined(CONCH_CAN_AVX2)
+    static int has_avx2 = -1;
+    if (has_avx2 < 0) {
+        __builtin_cpu_init();
+        has_avx2 = (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma")) ? 1 : 0;
+    }
+    if (has_avx2) {
+        gemm_f32_i8_avx2(M, N, K, x, w, scales, per_ch, bias, relu, out);
+        return;
+    }
+    gemm_f32_i8_scalar(M, N, K, x, w, scales, per_ch, bias, relu, out);
 #elif defined(CONCH_USE_NEON)
     for (int m = 0; m < M; m++) {
         const float* xm = x + (size_t)m * K;
@@ -373,17 +409,7 @@ static void gemm_f32_i8(int M, int N, int K,
         }
     }
 #else
-    for (int m = 0; m < M; m++) {
-        const float* xm = x + (size_t)m * K;
-        float* ym = out + (size_t)m * N;
-        for (int n = 0; n < N; n++) {
-            const int8_t* wn = w + (size_t)n * K;
-            float s = 0.0f;
-            for (int k = 0; k < K; k++) s += xm[k] * wn[k];
-            float r = s * (per_ch ? scales[n] : scales[0]) + (bias ? bias[n] : 0.0f);
-            ym[n] = (relu && r < 0.0f) ? 0.0f : r;
-        }
-    }
+    gemm_f32_i8_scalar(M, N, K, x, w, scales, per_ch, bias, relu, out);
 #endif
 }
 

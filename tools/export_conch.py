@@ -12,6 +12,15 @@ import struct
 import sys
 from collections import deque
 import numpy as np
+import gzip
+import lzma
+import shutil
+import subprocess
+import tempfile
+import urllib.request
+import zlib
+
+DLC_URL = "https://edgedl.me.gvt1.com/edgedl/dlc/kukui-release/R133-16151.2.0/dlc-scaled/libsoda-model-en-us-cnch24d3/package/dlc.img"
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import inspect_tflite as it
@@ -1001,16 +1010,248 @@ def write_conch_bin(graphs, out_path):
     print(f"\nWrote {out_path} ({len(out)/(1024*1024):.2f} MB; {len(blobs)} unique blobs = {dedup_mb:.2f} MB)")
 
 
+class SquashFSv4:
+    """Minimal stdlib-only SquashFS v4.0 reader (gzip / lzma / xz / uncompressed)."""
+    def __init__(self, f):
+        self.f = f
+        f.seek(0)
+        sb = f.read(96)
+        (magic, _, _, self.blk_sz, self.frags, self.comp, _, self.flags, _,
+         maj, min_, self.root_ino, _, _, _, self.ino_tbl, self.dir_tbl,
+         self.frag_tbl, _) = struct.unpack("<IIIIIIHHHHHHQQQQQQQQ", sb)
+        if magic != 0x73717368 or maj != 4:
+            raise ValueError("Not a SquashFS v4.0 image")
+        if self.comp not in (1, 2, 4):
+            if self.comp == 6:
+                try:
+                    from compression import zstd as _zstd  # Python 3.14+
+                    self._zstd = _zstd
+                except ImportError:
+                    raise RuntimeError("zstd_unsupported")
+            else:
+                raise RuntimeError(f"Unsupported SquashFS compression id {self.comp}")
+        self._meta_cache = {}
+        self._frag_cache = {}
+        self.frag_entries = self._load_fragments()
+
+    def _decomp(self, raw):
+        if self.comp == 1:
+            return zlib.decompress(raw)
+        if self.comp == 2:
+            return lzma.decompress(raw, format=lzma.FORMAT_ALONE)
+        if self.comp == 4:
+            return lzma.decompress(raw)
+        if self.comp == 6:
+            return self._zstd.decompress(raw)
+        return raw
+
+    def _read_meta_blk(self, abs_off):
+        if abs_off in self._meta_cache:
+            return self._meta_cache[abs_off]
+        self.f.seek(abs_off)
+        hdr = struct.unpack("<H", self.f.read(2))[0]
+        sz = hdr & 0x7FFF
+        uncomp = bool(hdr & 0x8000)
+        raw = self.f.read(sz)
+        dec = raw if uncomp else self._decomp(raw)
+        res = (dec, abs_off + 2 + sz)
+        self._meta_cache[abs_off] = res
+        return res
+
+    def _read_meta(self, tbl_start, blk_rel, off, nbytes):
+        out = bytearray()
+        cur_abs = tbl_start + blk_rel
+        cur_off = off
+        while len(out) < nbytes:
+            blk, nxt = self._read_meta_blk(cur_abs)
+            take = min(nbytes - len(out), len(blk) - cur_off)
+            if take > 0:
+                out.extend(blk[cur_off:cur_off + take])
+            cur_abs = nxt
+            cur_off = 0
+        return bytes(out), (cur_abs - tbl_start), cur_off
+
+    def _load_fragments(self):
+        if self.frags == 0 or self.frag_tbl == 0xFFFFFFFFFFFFFFFF:
+            return []
+        n_ptrs = (self.frags + 511) // 512
+        self.f.seek(self.frag_tbl)
+        ptrs = struct.unpack(f"<{n_ptrs}Q", self.f.read(8 * n_ptrs))
+        entries = []
+        for p in ptrs:
+            cnt = min(512, self.frags - len(entries))
+            raw, _, _ = self._read_meta(p, 0, 0, cnt * 16)
+            for i in range(cnt):
+                start, sraw, _ = struct.unpack_from("<QII", raw, i * 16)
+                entries.append((start, sraw & 0xFFFFFF, bool(sraw & (1 << 24))))
+        return entries
+
+    def _read_frag_blk(self, frag_idx):
+        if frag_idx not in self._frag_cache:
+            start, sz, uncomp = self.frag_entries[frag_idx]
+            self.f.seek(start)
+            raw = self.f.read(sz)
+            self._frag_cache[frag_idx] = raw if uncomp else self._decomp(raw)
+        return self._frag_cache[frag_idx]
+
+    def extract_all(self, out_dir, wanted_suffixes=(".tflite", ".mean_stddev", ".syms.compact", ".endpointer_portable_lstm_model")):
+        def walk(ino_ref, rel_path):
+            blk_rel = (ino_ref >> 16) & 0xFFFFFFFF
+            off = ino_ref & 0xFFFF
+            hdr, blk2, off2 = self._read_meta(self.ino_tbl, blk_rel, off, 16)
+            itype, _, _, _, _, _ = struct.unpack("<HHHHII", hdr)
+
+            if itype in (1, 8):  # basic_dir / ext_dir
+                if itype == 1:
+                    raw, _, _ = self._read_meta(self.ino_tbl, blk2, off2, 16)
+                    dir_blk, _, fsz, doff, _ = struct.unpack("<IIHHI", raw)
+                else:
+                    raw, _, _ = self._read_meta(self.ino_tbl, blk2, off2, 24)
+                    _, fsz, dir_blk, _, _, doff, _ = struct.unpack("<IIIIHHI", raw)
+                dlen = max(0, fsz - 3)
+                dbytes, _, _ = self._read_meta(self.dir_tbl, dir_blk, doff, dlen)
+                pos = 0
+                while pos < len(dbytes):
+                    cnt_m1, start_blk, _ = struct.unpack_from("<III", dbytes, pos)
+                    pos += 12
+                    for _ in range(cnt_m1 + 1):
+                        e_off, _, _, nsz_m1 = struct.unpack_from("<HhHH", dbytes, pos)
+                        pos += 8
+                        nm = dbytes[pos:pos + nsz_m1 + 1].decode("utf-8", "replace")
+                        pos += nsz_m1 + 1
+                        walk((start_blk << 16) | e_off, f"{rel_path}/{nm}" if rel_path else nm)
+            elif itype in (2, 9):  # basic_file / ext_file
+                if wanted_suffixes and not rel_path.endswith(wanted_suffixes):
+                    return
+                if itype == 2:
+                    raw, blk3, off3 = self._read_meta(self.ino_tbl, blk2, off2, 16)
+                    blk_start, frag_idx, blk_off, fsize = struct.unpack("<IIII", raw)
+                else:
+                    raw, blk3, off3 = self._read_meta(self.ino_tbl, blk2, off2, 40)
+                    blk_start, fsize, _, _, frag_idx, blk_off, _ = struct.unpack("<QQQIIII", raw)
+
+                has_frag = (frag_idx != 0xFFFFFFFF)
+                n_blks = (fsize // self.blk_sz) if has_frag else ((fsize + self.blk_sz - 1) // self.blk_sz)
+                bs_raw, _, _ = self._read_meta(self.ino_tbl, blk3, off3, n_blks * 4)
+                blk_sizes = struct.unpack(f"<{n_blks}I", bs_raw) if n_blks else ()
+
+                clean_rel = rel_path[5:] if rel_path.startswith("root/") else rel_path
+                dst_path = os.path.join(out_dir, clean_rel)
+                os.makedirs(os.path.dirname(dst_path), exist_ok=True)
+                rem = fsize
+                cur_pos = blk_start
+                with open(dst_path, "wb") as wf:
+                    for bs in blk_sizes:
+                        take = min(self.blk_sz, rem)
+                        if bs == 0:
+                            wf.write(b"\x00" * take)
+                        else:
+                            sz = bs & 0xFFFFFF
+                            uncomp = bool(bs & (1 << 24))
+                            self.f.seek(cur_pos)
+                            raw_b = self.f.read(sz)
+                            cur_pos += sz
+                            wf.write((raw_b if uncomp else self._decomp(raw_b))[:take])
+                        rem -= take
+                    if has_frag and rem > 0:
+                        fb = self._read_frag_blk(frag_idx)
+                        wf.write(fb[blk_off:blk_off + rem])
+
+        walk(self.root_ino, "")
+
+
+def ensure_models_present(model_dir, url=DLC_URL):
+    e2e = os.path.join(model_dir, "endtoendmodel")
+    if os.path.exists(os.path.join(e2e, "large-encoder.tflite")):
+        return
+    if os.path.exists(os.path.join(model_dir, "large-encoder.tflite")):
+        return
+
+    os.makedirs(model_dir, exist_ok=True)
+    img_path = os.path.join(model_dir, "dlc.img")
+    if not os.path.exists(img_path):
+        print(f"Downloading SODA model image from {url} ...")
+        req = urllib.request.Request(url, headers={"User-Agent": "gasr-export/1.0"})
+        with urllib.request.urlopen(req) as resp, open(img_path, "wb") as out:
+            shutil.copyfileobj(resp, out, length=1024 * 1024)
+
+    # Handle optional gzip wrapper on scaled DLC downloads
+    with open(img_path, "rb") as f:
+        magic = f.read(4)
+    sq_path = img_path
+    tmp_sq = None
+    if magic[:2] == b"\x1f\x8b":
+        print("Decompressing gzip-wrapped dlc.img ...")
+        tmp_sq = img_path + ".sqfs"
+        with gzip.open(img_path, "rb") as gf, open(tmp_sq, "wb") as out:
+            shutil.copyfileobj(gf, out, length=1024 * 1024)
+        sq_path = tmp_sq
+
+    print(f"Unpacking SquashFS -> {model_dir} ...")
+    try:
+        with open(sq_path, "rb") as sf:
+            SquashFSv4(sf).extract_all(model_dir)
+    except RuntimeError as e:
+        if str(e) == "zstd_unsupported" and shutil.which("unsquashfs"):
+            subprocess.check_call(["unsquashfs", "-f", "-d", model_dir, sq_path])
+            root_sub = os.path.join(model_dir, "root")
+            if os.path.isdir(os.path.join(root_sub, "endtoendmodel")):
+                for item in os.listdir(root_sub):
+                    shutil.move(os.path.join(root_sub, item), os.path.join(model_dir, item))
+                os.rmdir(root_sub)
+        else:
+            raise
+    finally:
+        if tmp_sq and os.path.exists(tmp_sq):
+            os.unlink(tmp_sq)
+
+
+def maybe_export_vocabs(e2e_dir):
+    try:
+        import marisa_trie
+    except ImportError:
+        return
+    for name in ("large.syms.compact", "large_natcon.syms.compact"):
+        src = os.path.join(e2e_dir, name)
+        dst = os.path.join(e2e_dir, name.replace(".syms.compact", ".vocab.bin"))
+        if os.path.exists(src) and not os.path.exists(dst):
+            with open(src, "rb") as f:
+                sdata = f.read()
+            magic_off = sdata.find(b"We love Marisa.\x00")
+            perm = np.frombuffer(sdata[-8192:], dtype="<u2") - 1
+            with tempfile.NamedTemporaryFile(suffix=".marisa", delete=False) as tf:
+                tf.write(sdata[magic_off:-8192])
+                tmp = tf.name
+            try:
+                trie = marisa_trie.Trie()
+                trie.load(tmp)
+            finally:
+                os.unlink(tmp)
+            syms = [trie.restore_key(int(perm[s])).encode("utf-8") for s in range(4096)]
+            offsets, pool = [0], bytearray()
+            for s in syms:
+                pool.extend(s); pool.append(0); offsets.append(len(pool))
+            with open(dst, "wb") as out:
+                out.write(b"CNCHVOC1")
+                out.write(struct.pack("<I", len(syms)))
+                out.write(struct.pack(f"<{len(offsets)}I", *offsets))
+                out.write(pool)
+            print(f"Wrote {dst} ({len(syms)} syms)")
+
+
 def main():
-    ap = argparse.ArgumentParser(description="Compile SODA en_us models to conch_en_us.bin")
-    ap.add_argument("model_dir", help="Path to SODAModels/")
+    ap = argparse.ArgumentParser(description="Download/unpack SODA en_us models and compile to conch_en_us.bin")
+    ap.add_argument("model_dir", help="Target SODAModels/ directory (downloaded & unpacked if missing)")
     ap.add_argument("-o", "--output", default=None, help="Output .bin path (default: <model_dir>/conch_en_us.bin)")
     ap.add_argument("--chunks", default="1,2,4,8", help="Comma-separated chunk_T variants to compile (default: 1,2,4,8)")
+    ap.add_argument("--url", default=DLC_URL, help="Override ChromeOS SODA dlc.img URL")
     args = ap.parse_args()
 
     chunks = [int(x) for x in args.chunks.split(",") if x.strip()]
     mdir = os.path.abspath(args.model_dir)
+    ensure_models_present(mdir, url=args.url)
     e2e = os.path.join(mdir, "endtoendmodel") if os.path.isdir(os.path.join(mdir, "endtoendmodel")) else mdir
+    maybe_export_vocabs(e2e)
 
     graphs = []
     print("Compiling SODA models -> CNCHBIN2:")
