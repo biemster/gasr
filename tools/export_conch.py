@@ -1018,7 +1018,7 @@ class SquashFSv4:
         sb = f.read(96)
         (magic, _, _, self.blk_sz, self.frags, self.comp, _, self.flags, _,
          maj, min_, self.root_ino, _, _, _, self.ino_tbl, self.dir_tbl,
-         self.frag_tbl, _) = struct.unpack("<IIIIIIHHHHHHQQQQQQQQ", sb)
+         self.frag_tbl, _) = struct.unpack("<IIIIIHHHHHHQQQQQQQQ", sb)
         if magic != 0x73717368 or maj != 4:
             raise ValueError("Not a SquashFS v4.0 image")
         if self.comp not in (1, 2, 4):
@@ -1067,8 +1067,11 @@ class SquashFSv4:
             take = min(nbytes - len(out), len(blk) - cur_off)
             if take > 0:
                 out.extend(blk[cur_off:cur_off + take])
-            cur_abs = nxt
-            cur_off = 0
+            if cur_off + take >= len(blk):
+                cur_abs = nxt
+                cur_off = 0
+            else:
+                cur_off += take
         return bytes(out), (cur_abs - tbl_start), cur_off
 
     def _load_fragments(self):
