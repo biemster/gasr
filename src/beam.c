@@ -226,6 +226,10 @@ typedef struct {
     float score;
 } tok_cand_t;
 
+void conch_beam_set_log_joint(conch_beam_t* b, bool is_log) {
+    b->joint_is_log = is_log;
+}
+
 int conch_beam_step_frames(conch_beam_t* b, const float* enc_frames, int n_frames) {
     enum { MAX_B = 64, MAX_A = CONCH_BEAM_MAX_K * 4 };
     beam_hyp_t A[MAX_A], next_A[MAX_A], B[MAX_B];
@@ -255,14 +259,16 @@ int conch_beam_step_frames(conch_beam_t* b, const float* enc_frames, int n_frame
                 if (!pred) return -1;
                 if (b->joint_fn(b->eng_ctx, ef, pred->dec_vec, probs) != 0) return -1;
 
-                float lp0 = logf(fmaxf(probs[0], 1e-30f));
+                const bool is_log = b->joint_is_log;
+                float lp0 = is_log ? probs[0] : logf(fmaxf(probs[0], 1e-30f));
                 float bsc = h.score + lp0;
                 if (bsc > best_b) best_b = bsc;
                 beam_hyp_t bh = { .node_id = h.node_id, .score = bsc, .curr_tok = h.curr_tok, .prev_tok = h.prev_tok };
                 upsert_hyp(B, &nB, MAX_B, &bh);
 
                 float nb_cutoff = fmaxf(best_a, best_b) - b->beam_width;
-                float rem_prob = fmaxf(1.0f - probs[0], 2e-7f);
+                float p0_lin = is_log ? expf(lp0) : probs[0];
+                float rem_prob = fmaxf(1.0f - p0_lin, 2e-7f);
                 if (h.score + logf(rem_prob) - pw * pred->min_pr < nb_cutoff) {
                     continue;
                 }
@@ -272,8 +278,29 @@ int conch_beam_step_frames(conch_beam_t* b, const float* enc_frames, int n_frame
                 int min_pos = 0;
                 float min_sc = NEG_INF_SCORE;
 
-                if (pw == 0.0f) {
-                    /* Monotonic: find top-K raw probabilities first, only call logf() K times */
+                if (is_log) {
+                    float min_lp = nb_cutoff - h.score + pw * pred->min_pr;
+                    const float* lpr = pred->log_prior;
+                    for (int k = 1; k < CONCH_VOCAB_N; k++) {
+                        float lpk = probs[k];
+                        if (lpk < min_lp) continue;
+                        float nsc = h.score + lpk - (pw != 0.0f ? pw * lpr[k - 1] : 0.0f);
+                        if (nsc < nb_cutoff) continue;
+                        if (n_top < K) {
+                            topk[n_top++] = (tok_cand_t){ .tok = k, .score = nsc };
+                            if (n_top == K) {
+                                min_pos = 0;
+                                for (int j = 1; j < K; j++) if (topk[j].score < topk[min_pos].score) min_pos = j;
+                                min_sc = topk[min_pos].score;
+                            }
+                        } else if (nsc > min_sc) {
+                            topk[min_pos] = (tok_cand_t){ .tok = k, .score = nsc };
+                            min_pos = 0;
+                            for (int j = 1; j < K; j++) if (topk[j].score < topk[min_pos].score) min_pos = j;
+                            min_sc = topk[min_pos].score;
+                        }
+                    }
+                } else if (pw == 0.0f) {
                     float p_floor = expf(nb_cutoff - h.score);
                     float min_p = p_floor;
                     for (int k = 1; k < CONCH_VOCAB_N; k++) {
@@ -283,17 +310,13 @@ int conch_beam_step_frames(conch_beam_t* b, const float* enc_frames, int n_frame
                             topk[n_top++] = (tok_cand_t){ .tok = k, .score = pk };
                             if (n_top == K) {
                                 min_pos = 0;
-                                for (int j = 1; j < K; j++) {
-                                    if (topk[j].score < topk[min_pos].score) min_pos = j;
-                                }
+                                for (int j = 1; j < K; j++) if (topk[j].score < topk[min_pos].score) min_pos = j;
                                 min_p = topk[min_pos].score;
                             }
                         } else {
                             topk[min_pos] = (tok_cand_t){ .tok = k, .score = pk };
                             min_pos = 0;
-                            for (int j = 1; j < K; j++) {
-                                if (topk[j].score < topk[min_pos].score) min_pos = j;
-                            }
+                            for (int j = 1; j < K; j++) if (topk[j].score < topk[min_pos].score) min_pos = j;
                             min_p = topk[min_pos].score;
                         }
                     }
@@ -312,17 +335,13 @@ int conch_beam_step_frames(conch_beam_t* b, const float* enc_frames, int n_frame
                             topk[n_top++] = (tok_cand_t){ .tok = k, .score = nsc };
                             if (n_top == K) {
                                 min_pos = 0;
-                                for (int j = 1; j < K; j++) {
-                                    if (topk[j].score < topk[min_pos].score) min_pos = j;
-                                }
+                                for (int j = 1; j < K; j++) if (topk[j].score < topk[min_pos].score) min_pos = j;
                                 min_sc = topk[min_pos].score;
                             }
                         } else if (nsc > min_sc) {
                             topk[min_pos] = (tok_cand_t){ .tok = k, .score = nsc };
                             min_pos = 0;
-                            for (int j = 1; j < K; j++) {
-                                if (topk[j].score < topk[min_pos].score) min_pos = j;
-                            }
+                            for (int j = 1; j < K; j++) if (topk[j].score < topk[min_pos].score) min_pos = j;
                             min_sc = topk[min_pos].score;
                         }
                     }

@@ -55,4 +55,6 @@ int conch_engine_rescore(conch_engine_t* e,
                          float* out_ac_scores,
                          float* out_lm_scores);
 
+bool conch_engine_joint_returns_log(const conch_engine_t* e);
+
 #endif

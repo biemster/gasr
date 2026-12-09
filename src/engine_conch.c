@@ -43,66 +43,31 @@ enum {
 };
 
 #pragma pack(push, 1)
-typedef struct {
-    uint64_t off;
-    uint64_t sz;
-} bin_blob_t;
+typedef struct { uint64_t off, sz; } bin_blob_t;
 
 typedef struct {
     char name[32];
-    uint8_t is_dynamic;
-    uint8_t domain_idx;
-    uint16_t num_tensors;
-    uint16_t num_ops;
-    uint16_t num_inputs;
-    uint16_t num_outputs;
-    uint16_t num_states;
-    uint16_t num_vars;
-    uint32_t scratch_bytes;
-    uint32_t state_arena_bytes;
+    uint8_t is_dynamic, domain_idx;
+    uint16_t num_tensors, num_ops, num_inputs, num_outputs, num_states, num_vars;
+    uint32_t scratch_bytes, state_arena_bytes;
     uint64_t payload_off;
     uint32_t io_pool_len;
-    uint16_t reserved; /* matches 68-byte stride in export_conch.py */
+    uint16_t reserved;
 } bin_graph_hdr_t;
 
 typedef struct {
-    uint8_t dtype;
-    uint8_t ndim;
-    uint8_t is_const;
-    uint8_t qmode;
+    uint8_t dtype, ndim, is_const, qmode;
     int32_t dims[4];
-    uint32_t blob_id;
-    uint32_t scale_blob_id;
-    uint32_t arena_off;
+    uint32_t blob_id, scale_blob_id, arena_off;
 } bin_tensor_t;
 
-typedef struct {
-    uint16_t in_tid;
-    uint16_t out_tid;
-    uint32_t arena_off;
-    uint32_t nbytes;
-} bin_state_t;
-
-typedef struct {
-    uint16_t tid;
-    uint32_t arena_off;
-    uint32_t nbytes;
-} bin_var_t;
-
-typedef struct {
-    uint16_t opcode;
-    uint8_t n_in;
-    uint8_t n_out;
-    uint16_t io_start;
-    int32_t p[8];
-} bin_op_t;
+typedef struct { uint16_t in_tid, out_tid; uint32_t arena_off, nbytes; } bin_state_t;
+typedef struct { uint16_t tid; uint32_t arena_off, nbytes; } bin_var_t;
+typedef struct { uint16_t opcode; uint8_t n_in, n_out; uint16_t io_start; int32_t p[8]; } bin_op_t;
 #pragma pack(pop)
 
 typedef struct {
-    uint8_t dtype;
-    uint8_t ndim;
-    uint8_t is_const;
-    uint8_t qmode;
+    uint8_t dtype, ndim, is_const, qmode;
     int32_t dims[4];
     size_t numel;
     void* data;
@@ -124,19 +89,35 @@ typedef struct {
     bool* is_state_in;
     bool* is_var;
 
-    int chunk_t;
-    int domain_id;
+    int chunk_t, domain_id;
     float* pending;
-    int pending_len;
-    int pending_cap;
-    int in_dim;
-    int out_dim;
+    int pending_len, pending_cap, in_dim, out_dim;
 } rt_graph_t;
 
-/* ---- Shape / Tensor Helpers ---- */
-static inline size_t dtype_bytes(uint8_t dt) {
-    return (dt == DT_F32 || dt == DT_I32) ? 4U : 1U;
-}
+/* ---- Hoisted Fast Joint State ---- */
+enum { FJ_LM_SLOTS = 256 };
+typedef struct {
+    uint64_t stamp;
+    uint8_t valid;
+    float dec[320];
+    float proj[512];
+} fj_lm_slot_t;
+
+typedef struct {
+    bool valid;
+    const rt_tensor_t* w_am;
+    const rt_tensor_t* w_lm;
+    const float* b_512;
+    const rt_tensor_t* w_out;
+    const float* b_out;
+    bool has_last_enc;
+    float last_enc[384];
+    float am_proj[512];
+    fj_lm_slot_t* lm_cache;
+    uint64_t clock;
+} fast_joint_t;
+
+static inline size_t dtype_bytes(uint8_t dt) { return (dt == DT_F32 || dt == DT_I32) ? 4U : 1U; }
 
 static inline size_t shape_numel(const int32_t dims[4], uint8_t ndim) {
     size_t n = 1;
@@ -189,13 +170,314 @@ static void compute_4d_bcast_strides(const rt_tensor_t* t, uint8_t out_nd, size_
 static void compute_row_strides(const int32_t dims[4], uint8_t ndim, size_t st[4]) {
     for (int i = 0; i < 4; i++) st[i] = 0;
     size_t cur = 1;
-    for (int a = (int)ndim - 1; a >= 0; a--) {
-        st[a] = cur;
-        cur *= (size_t)dims[a];
+    for (int a = (int)ndim - 1; a >= 0; a--) { st[a] = cur; cur *= (size_t)dims[a]; }
+}
+
+static bool is_suffix_bcast(const rt_tensor_t* big, const rt_tensor_t* small, const int32_t od[4], uint8_t ond) {
+    if (big->ndim != ond || big->numel != shape_numel(od, ond) || small->numel == 0) return false;
+    int32_t sd[4] = {1, 1, 1, 1};
+    for (int i = 0; i < (int)small->ndim; i++) {
+        sd[ond - 1 - i] = small->dims[small->ndim - 1 - i];
+    }
+    bool saw_one = false;
+    for (int a = (int)ond - 1; a >= 0; a--) {
+        if (sd[a] == 1) saw_one = true;
+        else if (saw_one || sd[a] != big->dims[a]) return false;
+    }
+    return (big->numel % small->numel) == 0;
+}
+
+#if defined(CONCH_CAN_AVX2)
+static int cpu_has_avx2_fma(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        __builtin_cpu_init();
+        cached = (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma")) ? 1 : 0;
+    }
+    return cached;
+}
+
+__attribute__((target("avx2,fma")))
+static inline __m256 fast_expf_avx2(__m256 x) {
+    x = _mm256_max_ps(x, _mm256_set1_ps(-87.3365f));
+    x = _mm256_min_ps(x, _mm256_set1_ps(88.3762f));
+    __m256 fx = _mm256_round_ps(_mm256_mul_ps(x, _mm256_set1_ps(1.4426950408889634f)),
+                                _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    x = _mm256_fnmadd_ps(fx, _mm256_set1_ps(0.693359375f), x);
+    x = _mm256_fnmadd_ps(fx, _mm256_set1_ps(-2.12194440e-4f), x);
+    __m256 y = _mm256_fmadd_ps(_mm256_set1_ps(1.9875691500e-4f), x, _mm256_set1_ps(1.3981999507e-3f));
+    y = _mm256_fmadd_ps(y, x, _mm256_set1_ps(8.3334519073e-3f));
+    y = _mm256_fmadd_ps(y, x, _mm256_set1_ps(4.1665795894e-2f));
+    y = _mm256_fmadd_ps(y, x, _mm256_set1_ps(1.6666665459e-1f));
+    y = _mm256_fmadd_ps(y, x, _mm256_set1_ps(5.0000001201e-1f));
+    y = _mm256_fmadd_ps(y, x, _mm256_set1_ps(1.0f));
+    y = _mm256_fmadd_ps(y, x, _mm256_set1_ps(1.0f));
+    __m256i emm0 = _mm256_add_epi32(_mm256_cvttps_epi32(fx), _mm256_set1_epi32(127));
+    __m256 pow2n = _mm256_castsi256_ps(_mm256_slli_epi32(emm0, 23));
+    return _mm256_mul_ps(y, pow2n);
+}
+
+__attribute__((target("avx2,fma")))
+static void vec_silu_avx2(const float* a, float* d, size_t N) {
+    const __m256 one = _mm256_set1_ps(1.0f);
+    const __m256 zero = _mm256_setzero_ps();
+    size_t i = 0;
+    for (; i + 7 < N; i += 8) {
+        __m256 x = _mm256_loadu_ps(a + i);
+        __m256 ex = fast_expf_avx2(_mm256_sub_ps(zero, x));
+        _mm256_storeu_ps(d + i, _mm256_div_ps(x, _mm256_add_ps(one, ex)));
+    }
+    for (; i < N; i++) { float x = a[i]; d[i] = x / (1.0f + expf(-x)); }
+}
+
+__attribute__((target("avx2,fma")))
+static void vec_logistic_avx2(const float* a, float* d, size_t N) {
+    const __m256 one = _mm256_set1_ps(1.0f);
+    const __m256 zero = _mm256_setzero_ps();
+    size_t i = 0;
+    for (; i + 7 < N; i += 8) {
+        __m256 x = _mm256_loadu_ps(a + i);
+        __m256 ex = fast_expf_avx2(_mm256_sub_ps(zero, x));
+        _mm256_storeu_ps(d + i, _mm256_div_ps(one, _mm256_add_ps(one, ex)));
+    }
+    for (; i < N; i++) d[i] = 1.0f / (1.0f + expf(-a[i]));
+}
+
+__attribute__((target("avx2,fma")))
+static void vec_tanh_avx2(const float* a, float* d, size_t N) {
+    const __m256 one = _mm256_set1_ps(1.0f);
+    const __m256 two = _mm256_set1_ps(2.0f);
+    size_t i = 0;
+    for (; i + 7 < N; i += 8) {
+        __m256 x = _mm256_loadu_ps(a + i);
+        __m256 e2 = fast_expf_avx2(_mm256_mul_ps(two, x));
+        _mm256_storeu_ps(d + i, _mm256_sub_ps(one, _mm256_div_ps(two, _mm256_add_ps(one, e2))));
+    }
+    for (; i < N; i++) d[i] = tanhf(a[i]);
+}
+
+__attribute__((target("avx2,fma")))
+static double vec_exp_sub_sum_avx2(const float* src, float sub_v, float* dst, int D) {
+    __m256 vsub = _mm256_set1_ps(sub_v);
+    __m256 vsum = _mm256_setzero_ps();
+    int j = 0;
+    for (; j + 7 < D; j += 8) {
+        __m256 e = fast_expf_avx2(_mm256_sub_ps(_mm256_loadu_ps(src + j), vsub));
+        _mm256_storeu_ps(dst + j, e);
+        vsum = _mm256_add_ps(vsum, e);
+    }
+    __m128 s1 = _mm_add_ps(_mm256_castps256_ps128(vsum), _mm256_extractf128_ps(vsum, 1));
+    s1 = _mm_hadd_ps(s1, s1);
+    s1 = _mm_hadd_ps(s1, s1);
+    double sum = (double)_mm_cvtss_f32(s1);
+    for (; j < D; j++) {
+        float e = expf(src[j] - sub_v);
+        dst[j] = e;
+        sum += (double)e;
+    }
+    return sum;
+}
+
+__attribute__((target("avx2,fma")))
+static void quantize_row_i8_avx2(const float* x, int K, int8_t* xq, float* out_scale) {
+    __m256 abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFFFFFF));
+    __m256 vmax = _mm256_setzero_ps();
+    int k = 0;
+    for (; k + 7 < K; k += 8) {
+        vmax = _mm256_max_ps(vmax, _mm256_and_ps(_mm256_loadu_ps(x + k), abs_mask));
+    }
+    __m128 m128 = _mm_max_ps(_mm256_castps256_ps128(vmax), _mm256_extractf128_ps(vmax, 1));
+    m128 = _mm_max_ps(m128, _mm_shuffle_ps(m128, m128, _MM_SHUFFLE(1, 0, 3, 2)));
+    m128 = _mm_max_ps(m128, _mm_shuffle_ps(m128, m128, _MM_SHUFFLE(2, 3, 0, 1)));
+    float max_abs = _mm_cvtss_f32(m128);
+    for (; k < K; k++) { float a = fabsf(x[k]); if (a > max_abs) max_abs = a; }
+
+    float inv = (max_abs > 1e-12f) ? (127.0f / max_abs) : 0.0f;
+    *out_scale = (max_abs > 1e-12f) ? (max_abs / 127.0f) : 0.0f;
+    __m256 vinv = _mm256_set1_ps(inv);
+    __m256i shuf = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+    k = 0;
+    for (; k + 31 < K; k += 32) {
+        __m256i i0 = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(x + k +  0), vinv));
+        __m256i i1 = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(x + k +  8), vinv));
+        __m256i i2 = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(x + k + 16), vinv));
+        __m256i i3 = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(x + k + 24), vinv));
+        __m256i b32 = _mm256_packs_epi16(_mm256_packs_epi32(i0, i1), _mm256_packs_epi32(i2, i3));
+        _mm256_storeu_si256((__m256i*)(xq + k), _mm256_permutevar8x32_epi32(b32, shuf));
+    }
+    for (; k < K; k++) {
+        float v = x[k] * inv;
+        int iv = (int)(v >= 0.0f ? v + 0.5f : v - 0.5f);
+        if (iv > 127) iv = 127; else if (iv < -127) iv = -127;
+        xq[k] = (int8_t)iv;
     }
 }
 
-/* ---- SIMD 2x4 Register-Blocked Symmetric INT8 GEMM (zero activation quant drift) ---- */
+__attribute__((target("avx2,fma")))
+static void gemm_f32_i8_avx2(int M, int N, int K,
+                             const float* x, const int8_t* w,
+                             const float* scales, bool per_ch,
+                             const float* bias, bool relu, float* out) {
+    int8_t stack_xq[8192];
+    float stack_sc[64];
+    int8_t* xq = ((size_t)M * (size_t)K <= sizeof(stack_xq))
+        ? stack_xq : (int8_t*)malloc((size_t)M * (size_t)K);
+    float* x_sc = ((size_t)M <= 64) ? stack_sc : (float*)malloc((size_t)M * sizeof(float));
+    if (!xq || !x_sc) {
+        if (xq != stack_xq) free(xq);
+        if (x_sc != stack_sc) free(x_sc);
+        return;
+    }
+    for (int m = 0; m < M; m++) quantize_row_i8_avx2(x + (size_t)m * K, K, xq + (size_t)m * K, &x_sc[m]);
+
+    const __m256i ones16 = _mm256_set1_epi16(1);
+    const __m128 vzero = _mm_setzero_ps();
+    int m = 0;
+    for (; m + 1 < M; m += 2) {
+        const int8_t* x0 = xq + (size_t)m * K;
+        const int8_t* x1 = x0 + K;
+        float xs0 = x_sc[m], xs1 = x_sc[m + 1];
+        float* y0 = out + (size_t)m * N;
+        float* y1 = y0 + N;
+        int n = 0;
+        for (; n + 3 < N; n += 4) {
+            const int8_t* w0 = w + (size_t)n * K;
+            const int8_t* w1 = w0 + K;
+            const int8_t* w2 = w1 + K;
+            const int8_t* w3 = w2 + K;
+            __m256i a00 = _mm256_setzero_si256(), a01 = _mm256_setzero_si256();
+            __m256i a02 = _mm256_setzero_si256(), a03 = _mm256_setzero_si256();
+            __m256i a10 = _mm256_setzero_si256(), a11 = _mm256_setzero_si256();
+            __m256i a12 = _mm256_setzero_si256(), a13 = _mm256_setzero_si256();
+            int k = 0;
+            for (; k + 31 < K; k += 32) {
+                __m256i vx0 = _mm256_loadu_si256((const __m256i*)(x0 + k));
+                __m256i vx1 = _mm256_loadu_si256((const __m256i*)(x1 + k));
+
+                __m256i wv0 = _mm256_loadu_si256((const __m256i*)(w0 + k));
+                __m256i aw0 = _mm256_abs_epi8(wv0);
+                a00 = _mm256_add_epi32(a00, _mm256_madd_epi16(_mm256_maddubs_epi16(aw0, _mm256_sign_epi8(vx0, wv0)), ones16));
+                a10 = _mm256_add_epi32(a10, _mm256_madd_epi16(_mm256_maddubs_epi16(aw0, _mm256_sign_epi8(vx1, wv0)), ones16));
+
+                __m256i wv1 = _mm256_loadu_si256((const __m256i*)(w1 + k));
+                __m256i aw1 = _mm256_abs_epi8(wv1);
+                a01 = _mm256_add_epi32(a01, _mm256_madd_epi16(_mm256_maddubs_epi16(aw1, _mm256_sign_epi8(vx0, wv1)), ones16));
+                a11 = _mm256_add_epi32(a11, _mm256_madd_epi16(_mm256_maddubs_epi16(aw1, _mm256_sign_epi8(vx1, wv1)), ones16));
+
+                __m256i wv2 = _mm256_loadu_si256((const __m256i*)(w2 + k));
+                __m256i aw2 = _mm256_abs_epi8(wv2);
+                a02 = _mm256_add_epi32(a02, _mm256_madd_epi16(_mm256_maddubs_epi16(aw2, _mm256_sign_epi8(vx0, wv2)), ones16));
+                a12 = _mm256_add_epi32(a12, _mm256_madd_epi16(_mm256_maddubs_epi16(aw2, _mm256_sign_epi8(vx1, wv2)), ones16));
+
+                __m256i wv3 = _mm256_loadu_si256((const __m256i*)(w3 + k));
+                __m256i aw3 = _mm256_abs_epi8(wv3);
+                a03 = _mm256_add_epi32(a03, _mm256_madd_epi16(_mm256_maddubs_epi16(aw3, _mm256_sign_epi8(vx0, wv3)), ones16));
+                a13 = _mm256_add_epi32(a13, _mm256_madd_epi16(_mm256_maddubs_epi16(aw3, _mm256_sign_epi8(vx1, wv3)), ones16));
+            }
+            __m256i h0 = _mm256_hadd_epi32(_mm256_hadd_epi32(a00, a01), _mm256_hadd_epi32(a02, a03));
+            __m256i h1 = _mm256_hadd_epi32(_mm256_hadd_epi32(a10, a11), _mm256_hadd_epi32(a12, a13));
+            __m128i s0_i = _mm_add_epi32(_mm256_castsi256_si128(h0), _mm256_extracti128_si256(h0, 1));
+            __m128i s1_i = _mm_add_epi32(_mm256_castsi256_si128(h1), _mm256_extracti128_si256(h1, 1));
+            if (k < K) {
+                int32_t t00 = 0, t01 = 0, t02 = 0, t03 = 0, t10 = 0, t11 = 0, t12 = 0, t13 = 0;
+                for (; k < K; k++) {
+                    int32_t v0 = x0[k], v1 = x1[k];
+                    t00 += v0 * w0[k]; t01 += v0 * w1[k]; t02 += v0 * w2[k]; t03 += v0 * w3[k];
+                    t10 += v1 * w0[k]; t11 += v1 * w1[k]; t12 += v1 * w2[k]; t13 += v1 * w3[k];
+                }
+                s0_i = _mm_add_epi32(s0_i, _mm_setr_epi32(t00, t01, t02, t03));
+                s1_i = _mm_add_epi32(s1_i, _mm_setr_epi32(t10, t11, t12, t13));
+            }
+            __m128 wsc = per_ch ? _mm_loadu_ps(scales + n) : _mm_set1_ps(scales[0]);
+            __m128 vb = bias ? _mm_loadu_ps(bias + n) : vzero;
+            __m128 f0 = _mm_fmadd_ps(_mm_cvtepi32_ps(s0_i), _mm_mul_ps(wsc, _mm_set1_ps(xs0)), vb);
+            __m128 f1 = _mm_fmadd_ps(_mm_cvtepi32_ps(s1_i), _mm_mul_ps(wsc, _mm_set1_ps(xs1)), vb);
+            if (relu) { f0 = _mm_max_ps(f0, vzero); f1 = _mm_max_ps(f1, vzero); }
+            _mm_storeu_ps(y0 + n, f0);
+            _mm_storeu_ps(y1 + n, f1);
+        }
+        for (; n < N; n++) {
+            const int8_t* wn = w + (size_t)n * K;
+            int32_t s0 = 0, s1 = 0;
+            for (int k = 0; k < K; k++) { s0 += (int32_t)x0[k] * wn[k]; s1 += (int32_t)x1[k] * wn[k]; }
+            float wsc = per_ch ? scales[n] : scales[0];
+            float b = bias ? bias[n] : 0.0f;
+            float r0 = (float)s0 * (xs0 * wsc) + b, r1 = (float)s1 * (xs1 * wsc) + b;
+            y0[n] = (relu && r0 < 0.0f) ? 0.0f : r0;
+            y1[n] = (relu && r1 < 0.0f) ? 0.0f : r1;
+        }
+    }
+    for (; m < M; m++) {
+        const int8_t* xm = xq + (size_t)m * K;
+        float xsm = x_sc[m];
+        float* ym = out + (size_t)m * N;
+        int n = 0;
+        for (; n + 7 < N; n += 8) {
+            const int8_t* w0 = w + (size_t)(n + 0) * K; const int8_t* w1 = w0 + K;
+            const int8_t* w2 = w1 + K; const int8_t* w3 = w2 + K;
+            const int8_t* w4 = w3 + K; const int8_t* w5 = w4 + K;
+            const int8_t* w6 = w5 + K; const int8_t* w7 = w6 + K;
+            __m256i a0 = _mm256_setzero_si256(), a1 = _mm256_setzero_si256();
+            __m256i a2 = _mm256_setzero_si256(), a3 = _mm256_setzero_si256();
+            __m256i a4 = _mm256_setzero_si256(), a5 = _mm256_setzero_si256();
+            __m256i a6 = _mm256_setzero_si256(), a7 = _mm256_setzero_si256();
+            int k = 0;
+            for (; k + 31 < K; k += 32) {
+                __m256i vx = _mm256_loadu_si256((const __m256i*)(xm + k));
+                #define MAC_ROW(idx) do { \
+                    __m256i wv = _mm256_loadu_si256((const __m256i*)(w##idx + k)); \
+                    a##idx = _mm256_add_epi32(a##idx, _mm256_madd_epi16( \
+                        _mm256_maddubs_epi16(_mm256_abs_epi8(wv), _mm256_sign_epi8(vx, wv)), ones16)); \
+                } while (0)
+                MAC_ROW(0); MAC_ROW(1); MAC_ROW(2); MAC_ROW(3);
+                MAC_ROW(4); MAC_ROW(5); MAC_ROW(6); MAC_ROW(7);
+                #undef MAC_ROW
+            }
+            __m256i hlo = _mm256_hadd_epi32(_mm256_hadd_epi32(a0, a1), _mm256_hadd_epi32(a2, a3));
+            __m256i hhi = _mm256_hadd_epi32(_mm256_hadd_epi32(a4, a5), _mm256_hadd_epi32(a6, a7));
+            __m128i slo = _mm_add_epi32(_mm256_castsi256_si128(hlo), _mm256_extracti128_si256(hlo, 1));
+            __m128i shi = _mm_add_epi32(_mm256_castsi256_si128(hhi), _mm256_extracti128_si256(hhi, 1));
+            __m256i s8 = _mm256_set_m128i(shi, slo);
+            if (k < K) {
+                int32_t t[8] = {0};
+                for (; k < K; k++) {
+                    int32_t vx = xm[k];
+                    t[0] += vx * w0[k]; t[1] += vx * w1[k]; t[2] += vx * w2[k]; t[3] += vx * w3[k];
+                    t[4] += vx * w4[k]; t[5] += vx * w5[k]; t[6] += vx * w6[k]; t[7] += vx * w7[k];
+                }
+                s8 = _mm256_add_epi32(s8, _mm256_loadu_si256((const __m256i*)t));
+            }
+            __m256 wsc = per_ch ? _mm256_loadu_ps(scales + n) : _mm256_set1_ps(scales[0]);
+            __m256 vb = bias ? _mm256_loadu_ps(bias + n) : _mm256_setzero_ps();
+            __m256 res = _mm256_fmadd_ps(_mm256_cvtepi32_ps(s8), _mm256_mul_ps(wsc, _mm256_set1_ps(xsm)), vb);
+            if (relu) res = _mm256_max_ps(res, _mm256_setzero_ps());
+            _mm256_storeu_ps(ym + n, res);
+        }
+        for (; n < N; n++) {
+            const int8_t* wn = w + (size_t)n * K;
+            int32_t s = 0;
+            for (int k = 0; k < K; k++) s += (int32_t)xm[k] * wn[k];
+            float r = (float)s * (xsm * (per_ch ? scales[n] : scales[0])) + (bias ? bias[n] : 0.0f);
+            ym[n] = (relu && r < 0.0f) ? 0.0f : r;
+        }
+    }
+    if (xq != stack_xq) free(xq);
+    if (x_sc != stack_sc) free(x_sc);
+}
+
+__attribute__((target("avx2,fma")))
+static void bmm_row_avx2(float av, const float* brow, float* crow, int N) {
+    __m256 va = _mm256_set1_ps(av);
+    int n = 0;
+    for (; n + 7 < N; n += 8) {
+        __m256 vc = _mm256_loadu_ps(crow + n);
+        __m256 vb = _mm256_loadu_ps(brow + n);
+        _mm256_storeu_ps(crow + n, _mm256_fmadd_ps(va, vb, vc));
+    }
+    for (; n < N; n++) crow[n] += av * brow[n];
+}
+#endif
+
 static void gemm_f32_i8_scalar(int M, int N, int K,
                                const float* x, const int8_t* w,
                                const float* scales, bool per_ch,
@@ -213,150 +495,12 @@ static void gemm_f32_i8_scalar(int M, int N, int K,
     }
 }
 
-#if defined(CONCH_CAN_AVX2)
-__attribute__((target("avx2,fma")))
-static void gemm_f32_i8_avx2(int M, int N, int K,
-                             const float* x, const int8_t* w,
-                             const float* scales, bool per_ch,
-                             const float* bias, bool relu, float* out) {
-    int m = 0;
-    for (; m + 1 < M; m += 2) {
-        const float* x0 = x + (size_t)m * K;
-        const float* x1 = x0 + K;
-        float* y0 = out + (size_t)m * N;
-        float* y1 = y0 + N;
-        int n = 0;
-        for (; n + 3 < N; n += 4) {
-            const int8_t* w0 = w + (size_t)n * K;
-            const int8_t* w1 = w0 + K;
-            const int8_t* w2 = w1 + K;
-            const int8_t* w3 = w2 + K;
-            __m256 a00 = _mm256_setzero_ps(), a01 = _mm256_setzero_ps();
-            __m256 a02 = _mm256_setzero_ps(), a03 = _mm256_setzero_ps();
-            __m256 a10 = _mm256_setzero_ps(), a11 = _mm256_setzero_ps();
-            __m256 a12 = _mm256_setzero_ps(), a13 = _mm256_setzero_ps();
-            int k = 0;
-            for (; k + 7 < K; k += 8) {
-                __m256 vx0 = _mm256_loadu_ps(x0 + k);
-                __m256 vx1 = _mm256_loadu_ps(x1 + k);
-                __m256 vw0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i*)(w0 + k))));
-                __m256 vw1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i*)(w1 + k))));
-                __m256 vw2 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i*)(w2 + k))));
-                __m256 vw3 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i*)(w3 + k))));
-                a00 = _mm256_fmadd_ps(vx0, vw0, a00); a01 = _mm256_fmadd_ps(vx0, vw1, a01);
-                a02 = _mm256_fmadd_ps(vx0, vw2, a02); a03 = _mm256_fmadd_ps(vx0, vw3, a03);
-                a10 = _mm256_fmadd_ps(vx1, vw0, a10); a11 = _mm256_fmadd_ps(vx1, vw1, a11);
-                a12 = _mm256_fmadd_ps(vx1, vw2, a12); a13 = _mm256_fmadd_ps(vx1, vw3, a13);
-            }
-            __m128 lo, hi;
-            #define HSUM8(v, dst) do { \
-                lo = _mm256_castps256_ps128(v); hi = _mm256_extractf128_ps(v, 1); \
-                lo = _mm_add_ps(lo, hi); lo = _mm_hadd_ps(lo, lo); lo = _mm_hadd_ps(lo, lo); \
-                dst = _mm_cvtss_f32(lo); \
-            } while (0)
-            float s00, s01, s02, s03, s10, s11, s12, s13;
-            HSUM8(a00, s00); HSUM8(a01, s01); HSUM8(a02, s02); HSUM8(a03, s03);
-            HSUM8(a10, s10); HSUM8(a11, s11); HSUM8(a12, s12); HSUM8(a13, s13);
-            #undef HSUM8
-            for (; k < K; k++) {
-                float v0 = x0[k], v1 = x1[k];
-                s00 += v0 * w0[k]; s01 += v0 * w1[k]; s02 += v0 * w2[k]; s03 += v0 * w3[k];
-                s10 += v1 * w0[k]; s11 += v1 * w1[k]; s12 += v1 * w2[k]; s13 += v1 * w3[k];
-            }
-            float sc0 = per_ch ? scales[n + 0] : scales[0];
-            float sc1 = per_ch ? scales[n + 1] : scales[0];
-            float sc2 = per_ch ? scales[n + 2] : scales[0];
-            float sc3 = per_ch ? scales[n + 3] : scales[0];
-            float b0 = bias ? bias[n + 0] : 0.0f, b1 = bias ? bias[n + 1] : 0.0f;
-            float b2 = bias ? bias[n + 2] : 0.0f, b3 = bias ? bias[n + 3] : 0.0f;
-            y0[n + 0] = s00 * sc0 + b0; y0[n + 1] = s01 * sc1 + b1;
-            y0[n + 2] = s02 * sc2 + b2; y0[n + 3] = s03 * sc3 + b3;
-            y1[n + 0] = s10 * sc0 + b0; y1[n + 1] = s11 * sc1 + b1;
-            y1[n + 2] = s12 * sc2 + b2; y1[n + 3] = s13 * sc3 + b3;
-            if (relu) {
-                for (int r = 0; r < 4; r++) {
-                    if (y0[n + r] < 0.0f) y0[n + r] = 0.0f;
-                    if (y1[n + r] < 0.0f) y1[n + r] = 0.0f;
-                }
-            }
-        }
-        for (; n < N; n++) {
-            const int8_t* wn = w + (size_t)n * K;
-            float s0 = 0.0f, s1 = 0.0f;
-            for (int k = 0; k < K; k++) { s0 += x0[k] * wn[k]; s1 += x1[k] * wn[k]; }
-            float sc = per_ch ? scales[n] : scales[0];
-            float b = bias ? bias[n] : 0.0f;
-            float r0 = s0 * sc + b, r1 = s1 * sc + b;
-            y0[n] = (relu && r0 < 0.0f) ? 0.0f : r0;
-            y1[n] = (relu && r1 < 0.0f) ? 0.0f : r1;
-        }
-    }
-    for (; m < M; m++) {
-        const float* xm = x + (size_t)m * K;
-        float* ym = out + (size_t)m * N;
-        int n = 0;
-        for (; n + 3 < N; n += 4) {
-            const int8_t* w0 = w + (size_t)n * K;
-            const int8_t* w1 = w0 + K;
-            const int8_t* w2 = w1 + K;
-            const int8_t* w3 = w2 + K;
-            __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
-            __m256 a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
-            int k = 0;
-            for (; k + 7 < K; k += 8) {
-                __m256 vx = _mm256_loadu_ps(xm + k);
-                __m256 vw0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i*)(w0 + k))));
-                __m256 vw1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i*)(w1 + k))));
-                __m256 vw2 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i*)(w2 + k))));
-                __m256 vw3 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i*)(w3 + k))));
-                a0 = _mm256_fmadd_ps(vx, vw0, a0); a1 = _mm256_fmadd_ps(vx, vw1, a1);
-                a2 = _mm256_fmadd_ps(vx, vw2, a2); a3 = _mm256_fmadd_ps(vx, vw3, a3);
-            }
-            __m128 lo, hi;
-            #define HSUM8(v, dst) do { \
-                lo = _mm256_castps256_ps128(v); hi = _mm256_extractf128_ps(v, 1); \
-                lo = _mm_add_ps(lo, hi); lo = _mm_hadd_ps(lo, lo); lo = _mm_hadd_ps(lo, lo); \
-                dst = _mm_cvtss_f32(lo); \
-            } while (0)
-            float s0, s1, s2, s3;
-            HSUM8(a0, s0); HSUM8(a1, s1); HSUM8(a2, s2); HSUM8(a3, s3);
-            #undef HSUM8
-            for (; k < K; k++) {
-                float vx = xm[k];
-                s0 += vx * w0[k]; s1 += vx * w1[k]; s2 += vx * w2[k]; s3 += vx * w3[k];
-            }
-            float b0 = bias ? bias[n + 0] : 0.0f, b1 = bias ? bias[n + 1] : 0.0f;
-            float b2 = bias ? bias[n + 2] : 0.0f, b3 = bias ? bias[n + 3] : 0.0f;
-            ym[n + 0] = s0 * (per_ch ? scales[n + 0] : scales[0]) + b0;
-            ym[n + 1] = s1 * (per_ch ? scales[n + 1] : scales[0]) + b1;
-            ym[n + 2] = s2 * (per_ch ? scales[n + 2] : scales[0]) + b2;
-            ym[n + 3] = s3 * (per_ch ? scales[n + 3] : scales[0]) + b3;
-            if (relu) {
-                for (int r = 0; r < 4; r++) if (ym[n + r] < 0.0f) ym[n + r] = 0.0f;
-            }
-        }
-        for (; n < N; n++) {
-            const int8_t* wn = w + (size_t)n * K;
-            float s = 0.0f;
-            for (int k = 0; k < K; k++) s += xm[k] * wn[k];
-            float r = s * (per_ch ? scales[n] : scales[0]) + (bias ? bias[n] : 0.0f);
-            ym[n] = (relu && r < 0.0f) ? 0.0f : r;
-        }
-    }
-}
-#endif
-
 static void gemm_f32_i8(int M, int N, int K,
                         const float* x, const int8_t* w,
                         const float* scales, bool per_ch,
                         const float* bias, bool relu, float* out) {
 #if defined(CONCH_CAN_AVX2)
-    static int has_avx2 = -1;
-    if (has_avx2 < 0) {
-        __builtin_cpu_init();
-        has_avx2 = (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma")) ? 1 : 0;
-    }
-    if (has_avx2) {
+    if (cpu_has_avx2_fma()) {
         gemm_f32_i8_avx2(M, N, K, x, w, scales, per_ch, bias, relu, out);
         return;
     }
@@ -367,10 +511,8 @@ static void gemm_f32_i8(int M, int N, int K,
         float* ym = out + (size_t)m * N;
         int n = 0;
         for (; n + 3 < N; n += 4) {
-            const int8_t* w0 = w + (size_t)n * K;
-            const int8_t* w1 = w0 + K;
-            const int8_t* w2 = w1 + K;
-            const int8_t* w3 = w2 + K;
+            const int8_t* w0 = w + (size_t)n * K; const int8_t* w1 = w0 + K;
+            const int8_t* w2 = w1 + K; const int8_t* w3 = w2 + K;
             float32x4_t a0 = vdupq_n_f32(0.0f), a1 = vdupq_n_f32(0.0f);
             float32x4_t a2 = vdupq_n_f32(0.0f), a3 = vdupq_n_f32(0.0f);
             int k = 0;
@@ -396,9 +538,7 @@ static void gemm_f32_i8(int M, int N, int K,
             ym[n + 1] = s1 * (per_ch ? scales[n + 1] : scales[0]) + (bias ? bias[n + 1] : 0.0f);
             ym[n + 2] = s2 * (per_ch ? scales[n + 2] : scales[0]) + (bias ? bias[n + 2] : 0.0f);
             ym[n + 3] = s3 * (per_ch ? scales[n + 3] : scales[0]) + (bias ? bias[n + 3] : 0.0f);
-            if (relu) {
-                for (int r = 0; r < 4; r++) if (ym[n + r] < 0.0f) ym[n + r] = 0.0f;
-            }
+            if (relu) for (int r = 0; r < 4; r++) if (ym[n + r] < 0.0f) ym[n + r] = 0.0f;
         }
         for (; n < N; n++) {
             const int8_t* wn = w + (size_t)n * K;
@@ -433,15 +573,15 @@ static void run_layernorm(const float* x, int M, int D, float eps,
     for (int m = 0; m < M; m++) {
         const float* xr = x + (size_t)m * D;
         float* yr = out + (size_t)m * D;
-        double sum = 0.0;
-        for (int j = 0; j < D; j++) sum += (double)xr[j];
-        float mean = (float)(sum / (double)D);
-        double sq = 0.0;
+        float sum = 0.0f;
+        for (int j = 0; j < D; j++) sum += xr[j];
+        float mean = sum / (float)D;
+        float sq = 0.0f;
         for (int j = 0; j < D; j++) {
-            double d = (double)xr[j] - (double)mean;
+            float d = xr[j] - mean;
             sq += d * d;
         }
-        float inv = 1.0f / sqrtf((float)(sq / (double)D) + eps);
+        float inv = 1.0f / sqrtf(sq / (float)D + eps);
         if (gamma && beta) {
             for (int j = 0; j < D; j++) yr[j] = (xr[j] - mean) * inv * gamma[j] + beta[j];
         } else if (gamma) {
@@ -454,8 +594,7 @@ static void run_layernorm(const float* x, int M, int D, float eps,
 
 static int run_ln_lstm(const rt_tensor_t* const ins[24], float cell_clip, rt_tensor_t* out) {
     const rt_tensor_t* x = ins[0];
-    int B = x->dims[0], n_in = x->dims[1];
-    int n_cell = ins[1]->dims[0];
+    int B = x->dims[0], n_in = x->dims[1], n_cell = ins[1]->dims[0];
     const float* xp = (const float*)x->data;
     float* h_st = (float*)ins[18]->data;
     float* c_st = (float*)ins[19]->data;
@@ -488,10 +627,8 @@ static int run_ln_lstm(const rt_tensor_t* const ins[24], float cell_clip, rt_ten
                 for (int j = 0; j < n_cell; j++) dst[j] += bp[j];
             }
         }
-        float* ig = gbuf + 0 * n_cell;
-        float* fg = gbuf + 1 * n_cell;
-        float* cg = gbuf + 2 * n_cell;
-        float* og = gbuf + 3 * n_cell;
+        float* ig = gbuf + 0 * n_cell, *fg = gbuf + 1 * n_cell;
+        float* cg = gbuf + 2 * n_cell, *og = gbuf + 3 * n_cell;
         for (int j = 0; j < n_cell; j++) {
             float i_v = 1.0f / (1.0f + expf(-ig[j]));
             float f_v = 1.0f / (1.0f + expf(-fg[j]));
@@ -503,26 +640,26 @@ static int run_ln_lstm(const rt_tensor_t* const ins[24], float cell_clip, rt_ten
                 else if (c_new < -cell_clip) c_new = -cell_clip;
             }
             float h_new = o_v * tanhf(c_new);
-            cb[j] = c_new;
-            hb[j] = h_new;
+            cb[j] = c_new; hb[j] = h_new;
             yp[(size_t)b * n_cell + j] = h_new;
         }
     }
-    free(gbuf);
-    free(rbuf);
+    free(gbuf); free(rbuf);
     return 0;
 }
 
 typedef struct { float val; int32_t idx; } topk_item_t;
 static int cmp_topk_desc(const void* a, const void* b) {
-    float va = ((const topk_item_t*)a)->val;
-    float vb = ((const topk_item_t*)b)->val;
+    float va = ((const topk_item_t*)a)->val, vb = ((const topk_item_t*)b)->val;
     return (vb > va) - (vb < va);
 }
 
 /* ---- Graph Execution ---- */
 static int exec_graph(rt_graph_t* g) {
     bool dyn = (g->hdr.is_dynamic != 0);
+#if defined(CONCH_CAN_AVX2)
+    bool use_avx = (cpu_has_avx2_fma() != 0);
+#endif
 
     for (uint16_t oi = 0; oi < g->hdr.num_ops; oi++) {
         const bin_op_t* op = &g->ops[oi];
@@ -546,8 +683,8 @@ static int exec_graph(rt_graph_t* g) {
             size_t N = o0->numel;
 
             bool same_shp = (t0->numel == N && t1->numel == N);
-            bool rhs_vec1d = (t1->ndim == 1 && t0->ndim >= 1 && t1->dims[0] == t0->dims[t0->ndim - 1] && t0->numel == N);
-            bool rhs_scalar = (t1->numel == 1 && t0->numel == N);
+            bool suf_bcast = (!same_shp && odt == DT_F32 && is_suffix_bcast(t0, t1, od, ond));
+            bool rhs_scalar = (!same_shp && !suf_bcast && t1->numel == 1 && t0->numel == N);
 
             if (odt == DT_F32 && same_shp) {
                 const float* a = (const float*)t0->data; const float* b = (const float*)t1->data;
@@ -562,21 +699,37 @@ static int exec_graph(rt_graph_t* g) {
                 else if (op->opcode == OP_DIV) for (size_t i = 0; i < N; i++) d[i] = a[i] / b[i];
                 else if (op->opcode == OP_MAXIMUM) for (size_t i = 0; i < N; i++) d[i] = a[i] > b[i] ? a[i] : b[i];
                 else for (size_t i = 0; i < N; i++) { float df = a[i] - b[i]; d[i] = df * df; }
-            } else if (odt == DT_F32 && (rhs_vec1d || rhs_scalar)) {
+            } else if (odt == DT_F32 && (suf_bcast || rhs_scalar)) {
                 const float* a = (const float*)t0->data; const float* b = (const float*)t1->data;
                 float* d = (float*)o0->data;
-                size_t C = t1->numel;
-                for (size_t i = 0; i < N; i++) {
-                    float va = a[i], vb = b[C == 1 ? 0 : (i % C)];
-                    float r = 0.0f;
-                    if (op->opcode == OP_ADD) r = va + vb;
-                    else if (op->opcode == OP_SUB) r = va - vb;
-                    else if (op->opcode == OP_MUL) r = va * vb;
-                    else if (op->opcode == OP_DIV) r = va / vb;
-                    else if (op->opcode == OP_MAXIMUM) r = va > vb ? va : vb;
-                    else { float df = va - vb; r = df * df; }
-                    if ((op->opcode == OP_ADD || op->opcode == OP_SUB) && op->p[0] == 1 && r < 0.0f) r = 0.0f;
-                    d[i] = r;
+                size_t B = t1->numel;
+                if (B == 1) {
+                    float vb = b[0];
+                    if (op->opcode == OP_ADD) {
+                        for (size_t i = 0; i < N; i++) d[i] = a[i] + vb;
+                        if (op->p[0] == 1) for (size_t i = 0; i < N; i++) if (d[i] < 0.0f) d[i] = 0.0f;
+                    } else if (op->opcode == OP_SUB) {
+                        for (size_t i = 0; i < N; i++) d[i] = a[i] - vb;
+                        if (op->p[0] == 1) for (size_t i = 0; i < N; i++) if (d[i] < 0.0f) d[i] = 0.0f;
+                    } else if (op->opcode == OP_MUL) for (size_t i = 0; i < N; i++) d[i] = a[i] * vb;
+                    else if (op->opcode == OP_DIV) { float inv = 1.0f / vb; for (size_t i = 0; i < N; i++) d[i] = a[i] * inv; }
+                    else if (op->opcode == OP_MAXIMUM) for (size_t i = 0; i < N; i++) d[i] = a[i] > vb ? a[i] : vb;
+                    else for (size_t i = 0; i < N; i++) { float df = a[i] - vb; d[i] = df * df; }
+                } else {
+                    for (size_t off = 0; off < N; off += B) {
+                        const float* ao = a + off;
+                        float* dst = d + off;
+                        if (op->opcode == OP_ADD) {
+                            for (size_t j = 0; j < B; j++) dst[j] = ao[j] + b[j];
+                            if (op->p[0] == 1) for (size_t j = 0; j < B; j++) if (dst[j] < 0.0f) dst[j] = 0.0f;
+                        } else if (op->opcode == OP_SUB) {
+                            for (size_t j = 0; j < B; j++) dst[j] = ao[j] - b[j];
+                            if (op->p[0] == 1) for (size_t j = 0; j < B; j++) if (dst[j] < 0.0f) dst[j] = 0.0f;
+                        } else if (op->opcode == OP_MUL) for (size_t j = 0; j < B; j++) dst[j] = ao[j] * b[j];
+                        else if (op->opcode == OP_DIV) for (size_t j = 0; j < B; j++) dst[j] = ao[j] / b[j];
+                        else if (op->opcode == OP_MAXIMUM) for (size_t j = 0; j < B; j++) dst[j] = ao[j] > b[j] ? ao[j] : b[j];
+                        else for (size_t j = 0; j < B; j++) { float df = ao[j] - b[j]; dst[j] = df * df; }
+                    }
                 }
             } else {
                 size_t sa[4], sb[4];
@@ -629,23 +782,45 @@ static int exec_graph(rt_graph_t* g) {
             tmp.ndim = ond; for (int i = 0; i < 4; i++) tmp.dims[i] = od[i];
             broadcast_shapes(&tmp, t2, od, &ond);
             if (dyn && ensure_rt_tensor(o0, od, ond, t1->dtype) != 0) return -1;
-            size_t sc[4], sa[4], sb[4];
-            compute_4d_bcast_strides(t0, ond, sc);
-            compute_4d_bcast_strides(t1, ond, sa);
-            compute_4d_bcast_strides(t2, ond, sb);
-            int32_t D0 = od[0], D1 = od[1], D2 = od[2], D3 = od[3];
+
+            size_t N = o0->numel;
             const uint8_t* cond = (const uint8_t*)t0->data;
             const float* a = (const float*)t1->data; const float* b = (const float*)t2->data;
             float* d = (float*)o0->data;
-            for (int32_t i0 = 0; i0 < D0; i0++)
-            for (int32_t i1 = 0; i1 < D1; i1++)
-            for (int32_t i2 = 0; i2 < D2; i2++)
-            for (int32_t i3 = 0; i3 < D3; i3++) {
-                size_t oi_ = (((size_t)i0 * D1 + i1) * D2 + i2) * D3 + i3;
-                size_t ic = (size_t)i0 * sc[0] + (size_t)i1 * sc[1] + (size_t)i2 * sc[2] + (size_t)i3 * sc[3];
-                size_t ia = (size_t)i0 * sa[0] + (size_t)i1 * sa[1] + (size_t)i2 * sa[2] + (size_t)i3 * sa[3];
-                size_t ib = (size_t)i0 * sb[0] + (size_t)i1 * sb[1] + (size_t)i2 * sb[2] + (size_t)i3 * sb[3];
-                d[oi_] = cond[ic] ? a[ia] : b[ib];
+
+            if (t0->numel == N && t1->numel == N && t2->numel == 1) {
+                float vb = b[0];
+                for (size_t i = 0; i < N; i++) d[i] = cond[i] ? a[i] : vb;
+            } else if (t0->numel == N && t1->numel == 1 && t2->numel == N) {
+                float va = a[0];
+                for (size_t i = 0; i < N; i++) d[i] = cond[i] ? va : b[i];
+            } else if (t0->numel < N && (N % t0->numel) == 0 && t1->numel == 1 && t2->numel == N &&
+                       t0->ndim == ond && t0->dims[ond - 1] == 1) {
+                size_t outer = t0->numel, inner = N / outer;
+                float va = a[0];
+                for (size_t o = 0; o < outer; o++) {
+                    if (cond[o]) {
+                        for (size_t j = 0; j < inner; j++) d[o * inner + j] = va;
+                    } else {
+                        memcpy(d + o * inner, b + o * inner, inner * sizeof(float));
+                    }
+                }
+            } else {
+                size_t sc[4], sa[4], sb[4];
+                compute_4d_bcast_strides(t0, ond, sc);
+                compute_4d_bcast_strides(t1, ond, sa);
+                compute_4d_bcast_strides(t2, ond, sb);
+                int32_t D0 = od[0], D1 = od[1], D2 = od[2], D3 = od[3];
+                for (int32_t i0 = 0; i0 < D0; i0++)
+                for (int32_t i1 = 0; i1 < D1; i1++)
+                for (int32_t i2 = 0; i2 < D2; i2++)
+                for (int32_t i3 = 0; i3 < D3; i3++) {
+                    size_t oi_ = (((size_t)i0 * D1 + i1) * D2 + i2) * D3 + i3;
+                    size_t ic = (size_t)i0 * sc[0] + (size_t)i1 * sc[1] + (size_t)i2 * sc[2] + (size_t)i3 * sc[3];
+                    size_t ia = (size_t)i0 * sa[0] + (size_t)i1 * sa[1] + (size_t)i2 * sa[2] + (size_t)i3 * sa[3];
+                    size_t ib = (size_t)i0 * sb[0] + (size_t)i1 * sb[1] + (size_t)i2 * sb[2] + (size_t)i3 * sb[3];
+                    d[oi_] = cond[ic] ? a[ia] : b[ib];
+                }
             }
             break;
         }
@@ -662,6 +837,13 @@ static int exec_graph(rt_graph_t* g) {
                 for (size_t i = 0; i < N; i++) d[i] = -a[i];
             } else {
                 const float* a = (const float*)t0->data; float* d = (float*)o0->data;
+#if defined(CONCH_CAN_AVX2)
+                if (use_avx) {
+                    if (op->opcode == OP_FUSED_SILU) { vec_silu_avx2(a, d, N); break; }
+                    if (op->opcode == OP_LOGISTIC)   { vec_logistic_avx2(a, d, N); break; }
+                    if (op->opcode == OP_TANH)       { vec_tanh_avx2(a, d, N); break; }
+                }
+#endif
                 if (op->opcode == OP_LOGISTIC) for (size_t i = 0; i < N; i++) d[i] = 1.0f / (1.0f + expf(-a[i]));
                 else if (op->opcode == OP_FUSED_SILU) for (size_t i = 0; i < N; i++) { float x = a[i]; d[i] = x / (1.0f + expf(-x)); }
                 else if (op->opcode == OP_TANH) for (size_t i = 0; i < N; i++) d[i] = tanhf(a[i]);
@@ -700,10 +882,16 @@ static int exec_graph(rt_graph_t* g) {
                 float mx = xr[0];
                 for (int j = 1; j < D; j++) if (xr[j] > mx) mx = xr[j];
                 double sum = 0.0;
-                for (int j = 0; j < D; j++) {
-                    float e = expf(xr[j] - mx);
-                    yr[j] = e;
-                    sum += (double)e;
+#if defined(CONCH_CAN_AVX2)
+                if (use_avx) sum = vec_exp_sub_sum_avx2(xr, mx, yr, D);
+                else
+#endif
+                {
+                    for (int j = 0; j < D; j++) {
+                        float e = expf(xr[j] - mx);
+                        yr[j] = e;
+                        sum += (double)e;
+                    }
                 }
                 if (op->opcode == OP_SOFTMAX) {
                     float inv = 1.0f / (float)sum;
@@ -730,8 +918,7 @@ static int exec_graph(rt_graph_t* g) {
             uint8_t rmask = 0;
             const int32_t* axes = (const int32_t*)t1->data;
             for (size_t i = 0; i < t1->numel; i++) {
-                int ax = axes[i];
-                if (ax < 0) ax += t0->ndim;
+                int ax = axes[i]; if (ax < 0) ax += t0->ndim;
                 rmask |= (uint8_t)(1U << ax);
             }
             int32_t od[4] = {1, 1, 1, 1}; uint8_t ond = 0;
@@ -756,9 +943,9 @@ static int exec_graph(rt_graph_t* g) {
                     const float* a = (const float*)t0->data; float* d = (float*)o0->data;
                     float div = (op->opcode == OP_MEAN) ? (1.0f / (float)D) : 1.0f;
                     for (int m = 0; m < M; m++) {
-                        double s = 0.0;
-                        for (int j = 0; j < D; j++) s += (double)a[(size_t)m * D + j];
-                        d[m] = (float)s * div;
+                        float s = 0.0f;
+                        for (int j = 0; j < D; j++) s += a[(size_t)m * D + j];
+                        d[m] = s * div;
                     }
                 }
             } else {
@@ -848,6 +1035,10 @@ static int exec_graph(rt_graph_t* g) {
                         for (int k = 0; k < K; k++) {
                             float av = Am[(size_t)m * K + k];
                             const float* brow = Bm + (size_t)k * N;
+#if defined(CONCH_CAN_AVX2)
+                            if (use_avx) bmm_row_avx2(av, brow, crow, N);
+                            else
+#endif
                             for (int n = 0; n < N; n++) crow[n] += av * brow[n];
                         }
                     }
@@ -919,9 +1110,7 @@ static int exec_graph(rt_graph_t* g) {
         }
         case OP_LSTM: {
             const rt_tensor_t* lstm_ins[24];
-            for (int k = 0; k < 24; k++) {
-                lstm_ins[k] = (k < op->n_in && ins[k] != NO_TID) ? &g->t[ins[k]] : NULL;
-            }
+            for (int k = 0; k < 24; k++) lstm_ins[k] = (k < op->n_in && ins[k] != NO_TID) ? &g->t[ins[k]] : NULL;
             float cell_clip; memcpy(&cell_clip, &op->p[0], 4);
             if (run_ln_lstm(lstm_ins, cell_clip, o0) != 0) return -1;
             break;
@@ -934,7 +1123,6 @@ static int exec_graph(rt_graph_t* g) {
             for (int a = 1; a < tbl->ndim; a++) od[idx->ndim + a - 1] = tbl->dims[a];
             uint8_t odt = (op->opcode == OP_GATHER_F32) ? DT_F32 : tbl->dtype;
             if (dyn && ensure_rt_tensor(o0, od, ond, odt) != 0) return -1;
-
             int D = (int)(tbl->numel / (size_t)tbl->dims[0]);
             const int32_t* ip = (const int32_t*)idx->data;
             if (op->opcode == OP_GATHER_F32 && tbl->dtype == DT_I8) {
@@ -980,18 +1168,15 @@ static int exec_graph(rt_graph_t* g) {
             break;
         }
         case OP_CONCAT: {
-            int ax = op->p[0];
-            if (ax < 0) ax += t0->ndim;
+            int ax = op->p[0]; if (ax < 0) ax += t0->ndim;
             int32_t od[4]; for (int a = 0; a < 4; a++) od[a] = t0->dims[a];
             od[ax] = 0;
             for (int k = 0; k < op->n_in; k++) od[ax] += g->t[ins[k]].dims[ax];
             if (dyn && ensure_rt_tensor(o0, od, t0->ndim, t0->dtype) != 0) return -1;
-
             size_t outer = 1, inner = dtype_bytes(t0->dtype);
             for (int a = 0; a < ax; a++) outer *= (size_t)od[a];
             for (int a = ax + 1; a < t0->ndim; a++) inner *= (size_t)od[a];
-            size_t out_ax_bytes = (size_t)od[ax] * inner;
-            size_t cur_ax = 0;
+            size_t out_ax_bytes = (size_t)od[ax] * inner, cur_ax = 0;
             for (int k = 0; k < op->n_in; k++) {
                 const rt_tensor_t* tk = &g->t[ins[k]];
                 size_t chunk = (size_t)tk->dims[ax] * inner;
@@ -1012,21 +1197,14 @@ static int exec_graph(rt_graph_t* g) {
             size_t outer = 1, inner = dtype_bytes(data_t->dtype);
             for (int a = 0; a < ax; a++) outer *= (size_t)data_t->dims[a];
             for (int a = ax + 1; a < data_t->ndim; a++) inner *= (size_t)data_t->dims[a];
-            size_t in_ax_bytes = (size_t)data_t->dims[ax] * inner;
-            size_t cur_ax = 0;
+            size_t in_ax_bytes = (size_t)data_t->dims[ax] * inner, cur_ax = 0;
             for (int s = 0; s < k; s++) {
                 rt_tensor_t* os_t = &g->t[outs[s]];
-                int32_t sdim;
-                if (op->opcode == OP_SPLIT) {
-                    sdim = data_t->dims[ax] / k;
-                } else {
-                    const int32_t* sizes = (const int32_t*)t1->data;
-                    sdim = sizes[s];
-                    if (sdim < 0) {
-                        int32_t known = 0;
-                        for (int j = 0; j < k; j++) if (sizes[j] >= 0) known += sizes[j];
-                        sdim = data_t->dims[ax] - known;
-                    }
+                int32_t sdim = (op->opcode == OP_SPLIT) ? (data_t->dims[ax] / k) : ((const int32_t*)t1->data)[s];
+                if (op->opcode == OP_SPLIT_V && sdim < 0) {
+                    int32_t known = 0;
+                    for (int j = 0; j < k; j++) if (((const int32_t*)t1->data)[j] >= 0) known += ((const int32_t*)t1->data)[j];
+                    sdim = data_t->dims[ax] - known;
                 }
                 if (dyn) {
                     int32_t od[4]; memcpy(od, data_t->dims, 16); od[ax] = sdim;
@@ -1043,11 +1221,9 @@ static int exec_graph(rt_graph_t* g) {
         }
         case OP_RESHAPE: {
             if (dyn) {
-                int32_t od[4] = {1, 1, 1, 1};
-                uint8_t ond = (uint8_t)t1->numel;
+                int32_t od[4] = {1, 1, 1, 1}; uint8_t ond = (uint8_t)t1->numel;
                 const int32_t* td = (const int32_t*)t1->data;
-                int neg_idx = -1;
-                size_t known = 1;
+                int neg_idx = -1; size_t known = 1;
                 for (uint8_t a = 0; a < ond; a++) {
                     if (td[a] == -1) neg_idx = a;
                     else { od[a] = td[a]; known *= (size_t)td[a]; }
@@ -1062,8 +1238,7 @@ static int exec_graph(rt_graph_t* g) {
             if (dyn) {
                 int ax = *(const int32_t*)t1->data;
                 if (ax < 0) ax += (int)t0->ndim + 1;
-                int32_t od[4] = {1, 1, 1, 1};
-                uint8_t ond = (uint8_t)(t0->ndim + 1);
+                int32_t od[4] = {1, 1, 1, 1}; uint8_t ond = (uint8_t)(t0->ndim + 1);
                 for (int a = 0, s = 0; a < ond; a++) od[a] = (a == ax) ? 1 : t0->dims[s++];
                 if (ensure_rt_tensor(o0, od, ond, t0->dtype) != 0) return -1;
             }
@@ -1072,17 +1247,13 @@ static int exec_graph(rt_graph_t* g) {
         }
         case OP_SQUEEZE: {
             if (dyn) {
-                int32_t od[4] = {1, 1, 1, 1};
-                uint8_t ond = 0;
-                /* Handles both K>=2 ([1,K,L] or [L,K,1] -> 2D) and K==1 edge case cleanly */
+                int32_t od[4] = {1, 1, 1, 1}; uint8_t ond = 0;
                 if (t0->ndim == 3 && t0->dims[0] == 1 && t0->dims[2] == 1) {
                     if (oi < 10) { od[0] = t0->dims[1]; od[1] = t0->dims[2]; }
                     else         { od[0] = t0->dims[0]; od[1] = t0->dims[1]; }
                     ond = 2;
                 } else {
-                    for (int a = 0; a < t0->ndim; a++) {
-                        if (t0->dims[a] != 1) od[ond++] = t0->dims[a];
-                    }
+                    for (int a = 0; a < t0->ndim; a++) if (t0->dims[a] != 1) od[ond++] = t0->dims[a];
                     if (ond == 0) { od[0] = 1; ond = 1; }
                 }
                 if (ensure_rt_tensor(o0, od, ond, t0->dtype) != 0) return -1;
@@ -1092,16 +1263,13 @@ static int exec_graph(rt_graph_t* g) {
         }
         case OP_TRANSPOSE: {
             const int32_t* perm = (const int32_t*)t1->data;
-            int32_t od[4] = {1, 1, 1, 1};
-            uint8_t nd = t0->ndim;
+            int32_t od[4] = {1, 1, 1, 1}; uint8_t nd = t0->ndim;
             for (int a = 0; a < nd; a++) od[a] = t0->dims[perm[a]];
             if (dyn && ensure_rt_tensor(o0, od, nd, t0->dtype) != 0) return -1;
-
             size_t in_st[4], out_st_in[4] = {0, 0, 0, 0};
             compute_row_strides(t0->dims, nd, in_st);
             for (int a = 0; a < nd; a++) out_st_in[a] = in_st[perm[a]];
-            size_t eb = dtype_bytes(t0->dtype);
-            size_t wpos = 0;
+            size_t eb = dtype_bytes(t0->dtype), wpos = 0;
             int32_t D0 = od[0], D1 = od[1], D2 = od[2], D3 = od[3];
             for (int32_t i0 = 0; i0 < D0; i0++)
             for (int32_t i1 = 0; i1 < D1; i1++)
@@ -1115,13 +1283,10 @@ static int exec_graph(rt_graph_t* g) {
             break;
         }
         case OP_SLICE: {
-            const int32_t* beg = (const int32_t*)t1->data;
-            const int32_t* sz = (const int32_t*)t2->data;
+            const int32_t* beg = (const int32_t*)t1->data, *sz = (const int32_t*)t2->data;
             int32_t b[4] = {0, 0, 0, 0}, e[4] = {1, 1, 1, 1}, od[4] = {1, 1, 1, 1};
             for (int a = 0; a < t0->ndim; a++) {
-                b[a] = beg[a];
-                od[a] = (sz[a] == -1) ? (t0->dims[a] - b[a]) : sz[a];
-                e[a] = b[a] + od[a];
+                b[a] = beg[a]; od[a] = (sz[a] == -1) ? (t0->dims[a] - b[a]) : sz[a]; e[a] = b[a] + od[a];
             }
             if (dyn && ensure_rt_tensor(o0, od, t0->ndim, t0->dtype) != 0) return -1;
             size_t st[4]; compute_row_strides(t0->dims, t0->ndim, st);
@@ -1137,20 +1302,15 @@ static int exec_graph(rt_graph_t* g) {
             break;
         }
         case OP_STRIDED_SLICE: {
-            const int32_t* beg = (const int32_t*)t1->data;
-            const int32_t* end_ = (const int32_t*)t2->data;
+            const int32_t* beg = (const int32_t*)t1->data, *end_ = (const int32_t*)t2->data;
             const int32_t* strd = (const int32_t*)g->t[ins[3]].data;
-            int bm = op->p[0], em = op->p[1], sa = op->p[4];
-            int nspec = (int)t1->numel;
+            int bm = op->p[0], em = op->p[1], sa = op->p[4], nspec = (int)t1->numel;
             int32_t b[4] = {0, 0, 0, 0}, e[4] = {1, 1, 1, 1}, s[4] = {1, 1, 1, 1}, od[4] = {1, 1, 1, 1};
             uint8_t ond = 0;
             for (int a = 0; a < t0->ndim; a++) {
-                if (a >= nspec) {
-                    b[a] = 0; e[a] = t0->dims[a]; s[a] = 1;
-                    od[ond++] = t0->dims[a];
-                } else if ((sa >> a) & 1) {
-                    int32_t idx = beg[a];
-                    if (idx < 0) idx += t0->dims[a];
+                if (a >= nspec) { b[a] = 0; e[a] = t0->dims[a]; s[a] = 1; od[ond++] = t0->dims[a]; }
+                else if ((sa >> a) & 1) {
+                    int32_t idx = beg[a]; if (idx < 0) idx += t0->dims[a];
                     b[a] = idx; e[a] = idx + 1; s[a] = 1;
                 } else {
                     int32_t bv = (bm & (1 << a)) ? 0 : beg[a];
@@ -1179,10 +1339,7 @@ static int exec_graph(rt_graph_t* g) {
         case OP_PAD: {
             const int32_t* pads = (const int32_t*)t1->data;
             int32_t od[4] = {1, 1, 1, 1}, p0[4] = {0, 0, 0, 0};
-            for (int a = 0; a < t0->ndim; a++) {
-                p0[a] = pads[a * 2 + 0];
-                od[a] = t0->dims[a] + p0[a] + pads[a * 2 + 1];
-            }
+            for (int a = 0; a < t0->ndim; a++) { p0[a] = pads[a * 2 + 0]; od[a] = t0->dims[a] + p0[a] + pads[a * 2 + 1]; }
             if (dyn && ensure_rt_tensor(o0, od, t0->ndim, t0->dtype) != 0) return -1;
             size_t eb = dtype_bytes(t0->dtype);
             memset(o0->data, 0, o0->numel * eb);
@@ -1219,10 +1376,8 @@ static int exec_graph(rt_graph_t* g) {
             break;
         }
         case OP_PACK: {
-            int ax = op->p[1];
-            if (ax < 0) ax += (int)t0->ndim + 1;
-            int32_t od[4] = {1, 1, 1, 1};
-            uint8_t ond = (uint8_t)(t0->ndim + 1);
+            int ax = op->p[1]; if (ax < 0) ax += (int)t0->ndim + 1;
+            int32_t od[4] = {1, 1, 1, 1}; uint8_t ond = (uint8_t)(t0->ndim + 1);
             for (int a = 0, s = 0; a < ond; a++) od[a] = (a == ax) ? op->n_in : t0->dims[s++];
             if (dyn && ensure_rt_tensor(o0, od, ond, t0->dtype) != 0) return -1;
             size_t outer = 1, inner = dtype_bytes(t0->dtype);
@@ -1244,9 +1399,7 @@ static int exec_graph(rt_graph_t* g) {
             break;
         }
         case OP_RANGE: {
-            int32_t s = *(const int32_t*)t0->data;
-            int32_t l = *(const int32_t*)t1->data;
-            int32_t d = *(const int32_t*)t2->data;
+            int32_t s = *(const int32_t*)t0->data, l = *(const int32_t*)t1->data, d = *(const int32_t*)t2->data;
             int32_t cnt = (d > 0 && l > s) ? ((l - s + d - 1) / d) : ((d < 0 && l < s) ? ((s - l - d - 1) / (-d)) : 0);
             int32_t od[4] = { cnt, 1, 1, 1 };
             if (dyn && ensure_rt_tensor(o0, od, 1, DT_I32) != 0) return -1;
@@ -1255,8 +1408,7 @@ static int exec_graph(rt_graph_t* g) {
             break;
         }
         case OP_FILL: {
-            int32_t od[4] = {1, 1, 1, 1};
-            uint8_t ond = (uint8_t)t0->numel;
+            int32_t od[4] = {1, 1, 1, 1}; uint8_t ond = (uint8_t)t0->numel;
             const int32_t* sd = (const int32_t*)t0->data;
             for (uint8_t a = 0; a < ond; a++) od[a] = sd[a];
             if (dyn && ensure_rt_tensor(o0, od, ond, t1->dtype) != 0) return -1;
@@ -1272,34 +1424,25 @@ static int exec_graph(rt_graph_t* g) {
         }
         case OP_CUMSUM: {
             if (dyn && ensure_rt_tensor(o0, t0->dims, t0->ndim, t0->dtype) != 0) return -1;
-            int ax = *(const int32_t*)t1->data;
-            if (ax < 0) ax += t0->ndim;
+            int ax = *(const int32_t*)t1->data; if (ax < 0) ax += t0->ndim;
             size_t outer = 1, inner = 1, ax_len = (size_t)t0->dims[ax];
             for (int a = 0; a < ax; a++) outer *= (size_t)t0->dims[a];
             for (int a = ax + 1; a < t0->ndim; a++) inner *= (size_t)t0->dims[a];
-            const float* src = (const float*)t0->data;
-            float* dst = (float*)o0->data;
+            const float* src = (const float*)t0->data; float* dst = (float*)o0->data;
             for (size_t o = 0; o < outer; o++) {
                 for (size_t in = 0; in < inner; in++) {
-                    double acc = 0.0;
+                    float acc = 0.0f;
                     for (size_t k = 0; k < ax_len; k++) {
                         size_t idx = (o * ax_len + k) * inner + in;
-                        if (op->p[0]) {
-                            dst[idx] = (float)acc;
-                            acc += (double)src[idx];
-                        } else {
-                            acc += (double)src[idx];
-                            dst[idx] = (float)acc;
-                        }
+                        if (op->p[0]) { dst[idx] = acc; acc += src[idx]; }
+                        else          { acc += src[idx]; dst[idx] = acc; }
                     }
                 }
             }
             break;
         }
         case OP_TOPK_V2: {
-            int D = t0->dims[t0->ndim - 1];
-            int M = (int)(t0->numel / (size_t)D);
-            int K = *(const int32_t*)t1->data;
+            int D = t0->dims[t0->ndim - 1], M = (int)(t0->numel / (size_t)D), K = *(const int32_t*)t1->data;
             const float* src = (const float*)t0->data;
             float* out_v = (float*)o0->data;
             int32_t* out_i = (int32_t*)g->t[outs[1]].data;
@@ -1309,10 +1452,7 @@ static int exec_graph(rt_graph_t* g) {
                 const float* row = src + (size_t)m * D;
                 for (int j = 0; j < D; j++) items[j] = (topk_item_t){ .val = row[j], .idx = j };
                 qsort(items, (size_t)D, sizeof(topk_item_t), cmp_topk_desc);
-                for (int k = 0; k < K; k++) {
-                    out_v[m * K + k] = items[k].val;
-                    out_i[m * K + k] = items[k].idx;
-                }
+                for (int k = 0; k < K; k++) { out_v[m * K + k] = items[k].val; out_i[m * K + k] = items[k].idx; }
             }
             free(items);
             break;
@@ -1408,10 +1548,7 @@ static int graph_flush(rt_graph_t* g, float* out_frames) {
         g->pending = np;
         g->pending_cap = total;
     }
-    if (pad > 0) {
-        memset(g->pending + (size_t)orig * g->in_dim, 0,
-               (size_t)pad * (size_t)g->in_dim * sizeof(float));
-    }
+    if (pad > 0) memset(g->pending + (size_t)orig * g->in_dim, 0, (size_t)pad * (size_t)g->in_dim * sizeof(float));
     float* tmp = (float*)malloc((size_t)total * (size_t)g->out_dim * sizeof(float));
     if (!tmp) return -1;
     for (int t = 0; t < total; t += g->chunk_t) {
@@ -1427,6 +1564,116 @@ static int graph_flush(rt_graph_t* g, float* out_frames) {
     return orig;
 }
 
+/* ---- Hoisted Fast HAT Joint (Caches AM & LM Projections + Direct Log-Probs) ---- */
+static void fast_joint_init(fast_joint_t* fj, const rt_graph_t* g) {
+    memset(fj, 0, sizeof(*fj));
+    const rt_tensor_t *w_am = NULL, *w_lm = NULL, *w_out = NULL;
+    const float *b_512 = NULL, *b_out = NULL;
+
+    for (uint16_t oi = 0; oi < g->hdr.num_ops; oi++) {
+        const bin_op_t* op = &g->ops[oi];
+        const uint16_t* io = g->io_pool + op->io_start;
+        if (op->opcode == OP_FULLY_CONNECTED) {
+            const rt_tensor_t* w = &g->t[io[1]];
+            if (w->dtype == DT_I8 && w->dims[0] == 512 && w->dims[1] == 384) w_am = w;
+            else if (w->dtype == DT_I8 && w->dims[0] == 512 && w->dims[1] == 320) w_lm = w;
+            else if (w->dtype == DT_I8 && w->dims[0] == 4100 && w->dims[1] == 512 && io[2] != NO_TID) {
+                w_out = w;
+                b_out = (const float*)g->t[io[2]].data;
+            }
+        } else if (op->opcode == OP_ADD) {
+            for (int k = 0; k < 2; k++) {
+                const rt_tensor_t* cand = &g->t[io[k]];
+                if (cand->is_const && cand->dtype == DT_F32 && cand->numel == 512) {
+                    b_512 = (const float*)cand->data;
+                }
+            }
+        }
+    }
+    if (!w_am || !w_lm || !b_512 || !w_out || !b_out) return;
+    fj->lm_cache = (fj_lm_slot_t*)calloc(FJ_LM_SLOTS, sizeof(fj_lm_slot_t));
+    if (!fj->lm_cache) return;
+    fj->w_am = w_am; fj->w_lm = w_lm; fj->b_512 = b_512;
+    fj->w_out = w_out; fj->b_out = b_out;
+    fj->valid = true;
+}
+
+static void fast_joint_free(fast_joint_t* fj) {
+    free(fj->lm_cache);
+    memset(fj, 0, sizeof(*fj));
+}
+
+static int fast_joint_run(fast_joint_t* fj, const float* enc384, const float* dec320, float* out_logp4096) {
+    if (!fj->has_last_enc || memcmp(fj->last_enc, enc384, 384 * sizeof(float)) != 0) {
+        gemm_f32_i8(1, 512, 384, enc384, (const int8_t*)fj->w_am->data,
+                    fj->w_am->scales, fj->w_am->qmode != 1, NULL, false, fj->am_proj);
+        memcpy(fj->last_enc, enc384, 384 * sizeof(float));
+        fj->has_last_enc = true;
+    }
+
+    uint32_t h0, h1, h2;
+    memcpy(&h0, &dec320[0], 4); memcpy(&h1, &dec320[7], 4); memcpy(&h2, &dec320[19], 4);
+    uint64_t hv = ((uint64_t)h0 * 0x9e3779b97f4a7c15ULL) ^ ((uint64_t)h1 * 0xbf58476d1ce4e5b9ULL) ^ h2;
+    int base = (int)((hv & (FJ_LM_SLOTS / 2 - 1)) * 2);
+    const float* lm_p = NULL;
+    for (int w = 0; w < 2; w++) {
+        fj_lm_slot_t* s = &fj->lm_cache[base + w];
+        if (s->valid && memcmp(s->dec, dec320, 320 * sizeof(float)) == 0) {
+            s->stamp = ++fj->clock;
+            lm_p = s->proj;
+            break;
+        }
+    }
+    if (!lm_p) {
+        int vic = 0;
+        if (fj->lm_cache[base].valid && (!fj->lm_cache[base + 1].valid ||
+            fj->lm_cache[base + 1].stamp < fj->lm_cache[base].stamp)) vic = 1;
+        fj_lm_slot_t* dst = &fj->lm_cache[base + vic];
+        gemm_f32_i8(1, 512, 320, dec320, (const int8_t*)fj->w_lm->data,
+                    fj->w_lm->scales, fj->w_lm->qmode != 1, NULL, false, dst->proj);
+        memcpy(dst->dec, dec320, 320 * sizeof(float));
+        dst->stamp = ++fj->clock;
+        dst->valid = 1;
+        lm_p = dst->proj;
+    }
+
+    float h[512];
+    const float* am_p = fj->am_proj;
+    const float* b5 = fj->b_512;
+    for (int i = 0; i < 512; i++) h[i] = am_p[i] + lm_p[i] + b5[i];
+#if defined(CONCH_CAN_AVX2)
+    if (cpu_has_avx2_fma()) vec_tanh_avx2(h, h, 512);
+    else
+#endif
+    for (int i = 0; i < 512; i++) h[i] = tanhf(h[i]);
+
+    gemm_f32_i8(1, 4096, 512, h, (const int8_t*)fj->w_out->data,
+                fj->w_out->scales, fj->w_out->qmode != 1, fj->b_out, false, out_logp4096);
+
+    float b = out_logp4096[0];
+    float sp_neg_b = (b < -20.0f) ? (-b + log1pf(expf(b))) : log1pf(expf(-b));
+    out_logp4096[0] = -sp_neg_b;
+
+    float mx = out_logp4096[1];
+    for (int k = 2; k < 4096; k++) if (out_logp4096[k] > mx) mx = out_logp4096[k];
+    float tmp_exp[4095];
+    double sum_exp = 0.0;
+#if defined(CONCH_CAN_AVX2)
+    if (cpu_has_avx2_fma()) sum_exp = vec_exp_sub_sum_avx2(out_logp4096 + 1, mx, tmp_exp, 4095);
+    else
+#endif
+    {
+        for (int k = 0; k < 4095; k++) {
+            float e = expf(out_logp4096[1 + k] - mx);
+            sum_exp += (double)e;
+        }
+    }
+    (void)tmp_exp;
+    float shift = b + sp_neg_b + mx + logf((float)sum_exp);
+    for (int k = 1; k < 4096; k++) out_logp4096[k] -= shift;
+    return 0;
+}
+
 /* ---- Loader for CNCHBIN2 ---- */
 struct conch_engine {
     uint8_t* map_base;
@@ -1435,6 +1682,7 @@ struct conch_engine {
     rt_graph_t enc1, casc;
     rt_graph_t dec1, joint1;
     rt_graph_t dec2, joint2, prior2;
+    fast_joint_t fjoint1, fjoint2;
 
     bool has_joint_aux;
     rt_graph_t joint_aux;
@@ -1501,25 +1749,14 @@ static int load_graph_by_name(const uint8_t* base, size_t map_sz, const bin_blob
         rt->qmode = bt[i].qmode;
         memcpy(rt->dims, bt[i].dims, 16);
         rt->numel = shape_numel(rt->dims, rt->ndim);
-        if (bt[i].scale_blob_id != 0xFFFFFFFFU) {
-            rt->scales = (const float*)(base + blobs[bt[i].scale_blob_id].off);
-        }
-        if (bt[i].is_const && bt[i].blob_id != 0xFFFFFFFFU) {
-            rt->data = (void*)(base + blobs[bt[i].blob_id].off);
-        } else if (!out->hdr.is_dynamic && !out->is_state_in[i] && !out->is_var[i]) {
-            rt->data = out->scratch + bt[i].arena_off;
-        }
+        if (bt[i].scale_blob_id != 0xFFFFFFFFU) rt->scales = (const float*)(base + blobs[bt[i].scale_blob_id].off);
+        if (bt[i].is_const && bt[i].blob_id != 0xFFFFFFFFU) rt->data = (void*)(base + blobs[bt[i].blob_id].off);
+        else if (!out->hdr.is_dynamic && !out->is_state_in[i] && !out->is_var[i]) rt->data = out->scratch + bt[i].arena_off;
     }
     sync_graph_state_ptrs(out);
 
-    if (out->hdr.num_inputs > 0) {
-        const rt_tensor_t* ti = &out->t[out->in_tids[0]];
-        out->in_dim = ti->dims[ti->ndim - 1];
-    }
-    if (out->hdr.num_outputs > 0) {
-        const rt_tensor_t* to = &out->t[out->out_tids[0]];
-        out->out_dim = to->dims[to->ndim - 1];
-    }
+    if (out->hdr.num_inputs > 0) out->in_dim = out->t[out->in_tids[0]].dims[out->t[out->in_tids[0]].ndim - 1];
+    if (out->hdr.num_outputs > 0) out->out_dim = out->t[out->out_tids[0]].dims[out->t[out->out_tids[0]].ndim - 1];
     return 0;
 }
 
@@ -1530,12 +1767,8 @@ static void free_graph(rt_graph_t* g) {
             if (!g->t[i].is_const && !g->is_state_in[i] && !g->is_var[i]) free(g->t[i].data);
         }
     }
-    free(g->t);
-    free(g->is_state_in);
-    free(g->is_var);
-    free(g->scratch);
-    free(g->state_arena);
-    free(g->pending);
+    free(g->t); free(g->is_state_in); free(g->is_var);
+    free(g->scratch); free(g->state_arena); free(g->pending);
     memset(g, 0, sizeof(*g));
 }
 
@@ -1591,21 +1824,18 @@ conch_engine_t* conch_engine_create(const conch_engine_opts_t* opts) {
     snprintf(nm1, sizeof(nm1), "enc1_t%d", c1);
     snprintf(nm2, sizeof(nm2), "casc_t%d", c2);
 
-    if (load_graph_by_name(e->map_base, e->map_size, blobs, ghdrs, n_graphs, nm1, c1, opts->domain_id, &e->enc1) != 0) {
-        fprintf(stderr, "engine_conch: %s missing from %s (re-export with --chunks %d)\n", nm1, bin_path, c1);
-        goto fail;
-    }
-    if (load_graph_by_name(e->map_base, e->map_size, blobs, ghdrs, n_graphs, nm2, c2, 0, &e->casc) != 0) {
-        fprintf(stderr, "engine_conch: %s missing from %s (re-export with --chunks %d)\n", nm2, bin_path, c2);
-        goto fail;
-    }
-    if (load_graph_by_name(e->map_base, e->map_size, blobs, ghdrs, n_graphs, "dec1", 1, 0, &e->dec1) != 0 ||
+    if (load_graph_by_name(e->map_base, e->map_size, blobs, ghdrs, n_graphs, nm1, c1, opts->domain_id, &e->enc1) != 0 ||
+        load_graph_by_name(e->map_base, e->map_size, blobs, ghdrs, n_graphs, nm2, c2, 0, &e->casc) != 0 ||
+        load_graph_by_name(e->map_base, e->map_size, blobs, ghdrs, n_graphs, "dec1", 1, 0, &e->dec1) != 0 ||
         load_graph_by_name(e->map_base, e->map_size, blobs, ghdrs, n_graphs, "joint1", 1, 0, &e->joint1) != 0 ||
         load_graph_by_name(e->map_base, e->map_size, blobs, ghdrs, n_graphs, "dec2", 1, 0, &e->dec2) != 0 ||
         load_graph_by_name(e->map_base, e->map_size, blobs, ghdrs, n_graphs, "joint2", 1, 0, &e->joint2) != 0 ||
         load_graph_by_name(e->map_base, e->map_size, blobs, ghdrs, n_graphs, "prior2", 1, 0, &e->prior2) != 0) {
         goto fail;
     }
+
+    fast_joint_init(&e->fjoint1, &e->joint1);
+    fast_joint_init(&e->fjoint2, &e->joint2);
 
     if (opts->use_joint_aux) {
         e->has_joint_aux = (load_graph_by_name(e->map_base, e->map_size, blobs, ghdrs, n_graphs,
@@ -1636,13 +1866,11 @@ fail:
 
 void conch_engine_destroy(conch_engine_t* e) {
     if (!e) return;
-    free_graph(&e->enc1);
-    free_graph(&e->casc);
-    free_graph(&e->dec1);
-    free_graph(&e->joint1);
-    free_graph(&e->dec2);
-    free_graph(&e->joint2);
-    free_graph(&e->prior2);
+    fast_joint_free(&e->fjoint1);
+    fast_joint_free(&e->fjoint2);
+    free_graph(&e->enc1); free_graph(&e->casc);
+    free_graph(&e->dec1); free_graph(&e->joint1);
+    free_graph(&e->dec2); free_graph(&e->joint2); free_graph(&e->prior2);
     if (e->has_joint_aux) free_graph(&e->joint_aux);
     if (e->has_enhancer) free_graph(&e->enhancer);
     if (e->has_ep) free_graph(&e->ep);
@@ -1655,6 +1883,8 @@ void conch_engine_destroy(conch_engine_t* e) {
 void conch_engine_reset(conch_engine_t* e) {
     graph_reset(&e->enc1);
     graph_reset(&e->casc);
+    e->fjoint1.has_last_enc = false;
+    e->fjoint2.has_last_enc = false;
     if (e->has_enhancer) {
         graph_reset(&e->enhancer);
         memset(e->vc_prev_raw, 0, sizeof(e->vc_prev_raw));
@@ -1736,7 +1966,6 @@ int conch_engine_casc_flush(conch_engine_t* e, float* out_384) {
 }
 
 static int run_dec_g(rt_graph_t* d, int32_t curr, int32_t prev, float* out_dec320) {
-    /* dec input 0 = inputs (curr), input 1 = previous_decoder_state_0 (prev) */
     memcpy(d->t[d->in_tids[0]].data, &curr, sizeof(int32_t));
     memcpy(d->t[d->in_tids[1]].data, &prev, sizeof(int32_t));
     if (exec_graph(d) != 0) return -1;
@@ -1756,17 +1985,29 @@ static int run_joint_g(rt_graph_t* j, const float* enc384, const float* dec320,
     return 0;
 }
 
+bool conch_engine_joint_returns_log(const conch_engine_t* e) {
+    return e->fjoint1.valid && e->fjoint2.valid;
+}
+
 int conch_engine_dec1(void* ctx, int32_t curr, int32_t prev, float* out_dec320) {
     return run_dec_g(&((conch_engine_t*)ctx)->dec1, curr, prev, out_dec320);
 }
 int conch_engine_joint1(void* ctx, const float* enc384, const float* dec320, float* out_probs4096) {
-    return run_joint_g(&((conch_engine_t*)ctx)->joint1, enc384, dec320, out_probs4096, 4096);
+    conch_engine_t* e = (conch_engine_t*)ctx;
+    if (e->fjoint1.valid && e->fjoint2.valid) {
+        return fast_joint_run(&e->fjoint1, enc384, dec320, out_probs4096);
+    }
+    return run_joint_g(&e->joint1, enc384, dec320, out_probs4096, 4096);
 }
 int conch_engine_dec2(void* ctx, int32_t curr, int32_t prev, float* out_dec320) {
     return run_dec_g(&((conch_engine_t*)ctx)->dec2, curr, prev, out_dec320);
 }
 int conch_engine_joint2(void* ctx, const float* enc384, const float* dec320, float* out_probs4096) {
-    return run_joint_g(&((conch_engine_t*)ctx)->joint2, enc384, dec320, out_probs4096, 4096);
+    conch_engine_t* e = (conch_engine_t*)ctx;
+    if (e->fjoint1.valid && e->fjoint2.valid) {
+        return fast_joint_run(&e->fjoint2, enc384, dec320, out_probs4096);
+    }
+    return run_joint_g(&e->joint2, enc384, dec320, out_probs4096, 4096);
 }
 int conch_engine_prior2(void* ctx, const float* dec320, float* out_prior4095) {
     rt_graph_t* p = &((conch_engine_t*)ctx)->prior2;

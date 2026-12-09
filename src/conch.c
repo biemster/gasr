@@ -169,6 +169,10 @@ conch_t* conch_create(const conch_config_t* cfg) {
     if (conch_beam_init(&c->beam2, 9, 7.0f, 8, c->cfg.prior_w_pass2,
                         c->eng, conch_engine_dec2, conch_engine_prior2, conch_engine_joint2) != 0) goto fail;
 
+    bool jlog = conch_engine_joint_returns_log(c->eng);
+    conch_beam_set_log_joint(&c->beam1, jlog);
+    conch_beam_set_log_joint(&c->beam2, jlog);
+
     c->ef1_hist.dim = 384;
     c->casc_frames.dim = 384;
     if (ensure_scratch(c, 256) != 0) goto fail;

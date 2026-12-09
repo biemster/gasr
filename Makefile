@@ -1,7 +1,7 @@
 CC       ?= cc
 ENGINE   ?= conch
 
-CFLAGS   ?= -O3 -std=c11 -Wall -Wextra -Werror=implicit-function-declaration -fPIC
+CFLAGS   ?= -O3 -fno-math-errno -ffp-contract=fast -std=c11 -Wall -Wextra -Werror=implicit-function-declaration -fPIC
 CPPFLAGS ?= -Isrc
 LDFLAGS  ?=
 

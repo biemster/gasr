@@ -930,6 +930,8 @@ int conch_engine_joint_aux(conch_engine_t* e, const float* enc384, int32_t curr,
     return run_joint(&e->joint_aux, enc384, dv, out4, 4);
 }
 
+bool conch_engine_joint_returns_log(const conch_engine_t* e) { (void)e; return false; }
+
 int conch_engine_rescore(conch_engine_t* e,
                          const float* casc_seq,
                          int T,

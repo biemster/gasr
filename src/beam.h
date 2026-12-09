@@ -46,6 +46,7 @@ typedef struct {
     float beam_width;
     int max_sym;
     float prior_weight;
+    bool joint_is_log;
 
     void* eng_ctx;
     conch_dec_fn dec_fn;
@@ -79,6 +80,7 @@ int conch_beam_init(conch_beam_t* b,
 void conch_beam_free(conch_beam_t* b);
 void conch_beam_reset(conch_beam_t* b);
 
+void conch_beam_set_log_joint(conch_beam_t* b, bool is_log);
 int conch_beam_step_frames(conch_beam_t* b, const float* enc_frames, int n_frames);
 
 /* Copies tokens of hypothesis idx (0 = best) into out_ids. Returns token length. */
