@@ -1,5 +1,5 @@
 # Stage 1: fetch latest release binary + matching release tools/, then export SODA models (no C compiler!)
-FROM python:3.12-slim AS builder
+FROM python:3.14-slim AS builder
 ARG TARGETARCH
 ARG GITHUB_REPO=biemster/gasr
 
@@ -39,7 +39,7 @@ RUN python3 /work/tools/export_conch.py /tmp/soda --output /tmp/conch_en_us.bin 
     rm -rf /tmp/soda
 
 # Stage 2: tiny runtime image (static binary + exported models only)
-FROM alpine:3.20
+FROM alpine:3.24
 COPY --from=builder /usr/local/bin/gasr /usr/local/bin/gasr
 COPY --from=builder /models /models
 
