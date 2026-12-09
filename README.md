@@ -114,7 +114,7 @@ gasr <model_dir_or_bin> (--wav <file.wav> | --stdin) [options]
 | `--prior-w <float>` | `0.26` | Pass-2 HAT Internal Language Model (`joint_prior_1`) subtraction weight. |
 | `--no-rescore` | off | Disable `rank_candidates_acoustic` (LAS acoustic rescorer) and `rank_candidates` (Conformer LM rescorer) at flush. |
 | `--spoken-punct` | off | Convert spoken punctuation macros (`▁{period}`, `▁{comma}`, `▁{question-mark}`, etc.) to `.`, `,`, `?`, etc. |
-| `--threads <N>` | `1` | Encoder TFLite threads (applies only when built with `ENGINE=tflite`). |
+| `--threads <N>` | `1` | Worker threads (`1..8`) for large matrix multiplications (`encoder`, `cascaded_encoder`, batched `joint`, and Conformer LM rescorer). `1` spawns zero worker threads; `2` or `4` parallelizes across cores on multi-core hosts. |
 
 ### Live VAD, AGC & Output (`--stdin`)
 

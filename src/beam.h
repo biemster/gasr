@@ -18,6 +18,9 @@
 typedef int (*conch_dec_fn)(void* ctx, int32_t curr, int32_t prev, float* out_dec320);
 typedef int (*conch_prior_fn)(void* ctx, const float* dec320, float* out_prior4095);
 typedef int (*conch_joint_fn)(void* ctx, const float* enc384, const float* dec320, float* out_probs4096);
+typedef int (*conch_joint_batch_fn)(void* ctx, const float* enc384,
+                                    const float* const* dec_vecs, int n_batch,
+                                    float* out_probs_flat);
 
 typedef struct {
     int32_t parent;
@@ -47,6 +50,8 @@ typedef struct {
     int max_sym;
     float prior_weight;
     bool joint_is_log;
+    conch_joint_batch_fn joint_batch_fn;
+    float* probs_batch;
 
     void* eng_ctx;
     conch_dec_fn dec_fn;
@@ -81,6 +86,7 @@ void conch_beam_free(conch_beam_t* b);
 void conch_beam_reset(conch_beam_t* b);
 
 void conch_beam_set_log_joint(conch_beam_t* b, bool is_log);
+void conch_beam_set_joint_batch(conch_beam_t* b, conch_joint_batch_fn fn);
 int conch_beam_step_frames(conch_beam_t* b, const float* enc_frames, int n_frames);
 
 /* Copies tokens of hypothesis idx (0 = best) into out_ids. Returns token length. */

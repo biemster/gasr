@@ -26,11 +26,11 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import inspect_tflite as it
 import inspect_phase2 as ip2
 
-DT_F32, DT_I32, DT_BOOL, DT_I8 = 0, 1, 2, 3
-DTYPE_STR_TO_ID = {"f32": DT_F32, "i32": DT_I32, "bool": DT_BOOL, "i8": DT_I8}
+DT_F32, DT_I32, DT_BOOL, DT_I8, DT_I4 = 0, 1, 2, 3, 4
+DTYPE_STR_TO_ID = {"f32": DT_F32, "i32": DT_I32, "bool": DT_BOOL, "i8": DT_I8, "i4": DT_I4}
 NP_TO_DT = {np.dtype("float32"): DT_F32, np.dtype("int32"): DT_I32, np.dtype("bool"): DT_BOOL, np.dtype("int8"): DT_I8}
 DT_TO_NP = {DT_F32: np.float32, DT_I32: np.int32, DT_BOOL: np.bool_, DT_I8: np.int8}
-DT_BYTES = {DT_F32: 4, DT_I32: 4, DT_BOOL: 1, DT_I8: 1}
+DT_BYTES = {DT_F32: 4, DT_I32: 4, DT_BOOL: 1, DT_I8: 1, DT_I4: 1}
 ACT_MAP = {"NONE": 0, "RELU": 1, "RELU_N1_TO_1": 2, "RELU6": 3, "TANH": 4}
 PAD_MAP = {"SAME": 0, "VALID": 1}
 NO_TID = 0xFFFF
@@ -98,17 +98,26 @@ def load_full_tflite(path):
         const_arr = None
         if bid > 0 and len(raw_bytes) > 0 and not is_var:
             if tp == "i4":
-                numel = int(np.prod(shp)) if shp else 1
-                u = np.frombuffer(raw_bytes, dtype=np.uint8)
-                lo = (u & 0x0F).astype(np.int8)
-                lo = np.where(lo >= 8, lo - 16, lo).astype(np.int8)
-                hi = (u >> 4).astype(np.int8)
-                hi = np.where(hi >= 8, hi - 16, hi).astype(np.int8)
-                unp = np.empty(u.size * 2, dtype=np.int8)
-                unp[0::2] = lo
-                unp[1::2] = hi
-                const_arr = unp[:numel].reshape(shp).copy()
-                tp = "i8"
+             numel = int(np.prod(shp)) if shp else 1
+             u = np.frombuffer(raw_bytes, dtype=np.uint8)
+             lo = (u & 0x0F).astype(np.int8)
+             lo = np.where(lo >= 8, lo - 16, lo).astype(np.int8)
+             hi = (u >> 4).astype(np.int8)
+             hi = np.where(hi >= 8, hi - 16, hi).astype(np.int8)
+             unp = np.empty(u.size * 2, dtype=np.int8)
+             unp[0::2] = lo
+             unp[1::2] = hi
+             w = unp[:numel].reshape(shp)
+             if len(shp) == 2 and (shp[0] % 4 == 0) and (shp[1] % 16 == 0):
+                 N, K = shp
+                 wt = w.reshape(N // 4, 4, K // 16, 16).transpose(0, 2, 1, 3)
+                 p_lo = wt[..., :8].astype(np.uint8) & 0x0F
+                 p_hi = (wt[..., 8:].astype(np.uint8) & 0x0F) << 4
+                 const_arr = np.ascontiguousarray((p_lo | p_hi).astype(np.uint8))
+                 tp = "i4"
+             else:
+                 const_arr = w.copy()
+                 tp = "i8"
             else:
                 np_dt = DT_TO_NP[DTYPE_STR_TO_ID[tp]]
                 const_arr = np.frombuffer(raw_bytes, dtype=np_dt).reshape(shp).copy()
@@ -920,6 +929,7 @@ def write_conch_bin(graphs, out_path):
             elif nm == "FULLY_CONNECTED":
                 p[0] = ACT_MAP.get(opt.get("act", "NONE"), 0)
                 p[1] = int(opt.get("keep_nd", 0))
+                p[2] = int(opt.get("asym_q", 0))
             elif nm == "BATCH_MATMUL":
                 p[0] = int(opt.get("adj_x", 0))
                 p[1] = int(opt.get("adj_y", 0))
@@ -960,7 +970,7 @@ def write_conch_bin(graphs, out_path):
         g["io_pool_len"] = len(io_pool)
         g_payloads.append(bytes(buf))
 
-    # Write final CNCHBIN2 binary with 64-byte aligned blobs & graph payloads
+    # Write final CNCHBIN3 binary with 64-byte aligned blobs & graph payloads
     header_sz = 16
     blob_tbl_sz = len(blobs) * 16
     g_hdr_sz = len(graphs) * 68  # 32 + 4 + 12 + 16 + 4 = 68 bytes
@@ -979,7 +989,7 @@ def write_conch_bin(graphs, out_path):
         cur += len(pl)
 
     out = bytearray(cur)
-    struct.pack_into("<8sII", out, 0, b"CNCHBIN2", len(blobs), len(graphs))
+    struct.pack_into("<8sII", out, 0, b"CNCHBIN3", len(blobs), len(graphs))
 
     pos = header_sz
     for off, sz in blob_offs:
@@ -1257,7 +1267,7 @@ def main():
     maybe_export_vocabs(e2e)
 
     graphs = []
-    print("Compiling SODA models -> CNCHBIN2:")
+    print("Compiling SODA models -> CNCHBIN3:")
     for t in chunks:
         graphs.append(compile_graph(f"enc1_t{t}", os.path.join(e2e, "large-encoder.tflite"), {0: (1, t, 1024)}))
     for t in chunks:

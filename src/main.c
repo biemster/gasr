@@ -367,7 +367,7 @@ static void usage(const char* argv0) {
         "  --no-rescore                     Disable acoustic/LM rescoring\n"
         "  --spoken-punct                   Convert {period}/{comma}/... macros\n"
         "  --ep                             Enable Unified Endpointer\n"
-        "  --threads <N>                    Encoder TFLite threads (default: 1)\n"
+        "  --threads <N>                    Worker threads 1..8 (default: 1)\n"
         "  --stream-sim                     Feed --wav in --chunk-ms chunks\n"
         "  --chunk-ms <ms>                  Chunk size for --stream-sim (default: 60)\n"
         "  --vad / --no-vad                 Enable/disable VAD+AGC on --stdin (default: on)\n"

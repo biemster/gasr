@@ -932,6 +932,20 @@ int conch_engine_joint_aux(conch_engine_t* e, const float* enc384, int32_t curr,
 
 bool conch_engine_joint_returns_log(const conch_engine_t* e) { (void)e; return false; }
 
+int conch_engine_joint1_batch(void* ctx, const float* enc384, const float* const* dec_vecs, int n_batch, float* out_probs_flat) {
+    for (int i = 0; i < n_batch; i++) {
+        if (conch_engine_joint1(ctx, enc384, dec_vecs[i], out_probs_flat + (size_t)i * 4096) != 0) return -1;
+    }
+    return 0;
+}
+
+int conch_engine_joint2_batch(void* ctx, const float* enc384, const float* const* dec_vecs, int n_batch, float* out_probs_flat) {
+    for (int i = 0; i < n_batch; i++) {
+        if (conch_engine_joint2(ctx, enc384, dec_vecs[i], out_probs_flat + (size_t)i * 4096) != 0) return -1;
+    }
+    return 0;
+}
+
 int conch_engine_rescore(conch_engine_t* e,
                          const float* casc_seq,
                          int T,

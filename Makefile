@@ -1,13 +1,14 @@
 CC       ?= cc
 ENGINE   ?= conch
 
-CFLAGS   ?= -O3 -fno-math-errno -ffp-contract=fast -std=c11 -Wall -Wextra -Werror=implicit-function-declaration -fPIC
+CFLAGS   ?= -O3 -fno-math-errno -ffp-contract=fast -pthread -std=c11 -Wall -Wextra -Werror=implicit-function-declaration -fPIC
 CPPFLAGS ?= -Isrc
 LDFLAGS  ?=
 
 ifeq ($(ENGINE),conch)
   ENGINE_SRC := src/engine_conch.c
   LDLIBS     ?= -lm
+  LDFLAGS    += -pthread
 else ifeq ($(ENGINE),tflite)
   ENGINE_SRC := src/engine_tflite.c
   LDLIBS     ?= -ltensorflowlite_c -lm

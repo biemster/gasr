@@ -172,6 +172,8 @@ conch_t* conch_create(const conch_config_t* cfg) {
     bool jlog = conch_engine_joint_returns_log(c->eng);
     conch_beam_set_log_joint(&c->beam1, jlog);
     conch_beam_set_log_joint(&c->beam2, jlog);
+    conch_beam_set_joint_batch(&c->beam1, conch_engine_joint1_batch);
+    conch_beam_set_joint_batch(&c->beam2, conch_engine_joint2_batch);
 
     c->ef1_hist.dim = 384;
     c->casc_frames.dim = 384;

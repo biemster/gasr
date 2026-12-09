@@ -123,6 +123,12 @@ int conch_beam_init(conch_beam_t* b,
         return -1;
     }
 
+    b->probs_batch = (float*)malloc((size_t)(CONCH_BEAM_MAX_K * 4) * CONCH_VOCAB_N * sizeof(float));
+    if (!b->nodes || !b->intern_ht || !b->probs_batch) {
+        conch_beam_free(b);
+        return -1;
+    }
+
     if (prior_weight > 0.0f && prior_fn != NULL) {
         b->prior_slab = (float*)malloc((size_t)CONCH_PRED_SLOTS * CONCH_PRIOR_N * sizeof(float));
         if (!b->prior_slab) {
@@ -141,6 +147,7 @@ int conch_beam_init(conch_beam_t* b,
 void conch_beam_free(conch_beam_t* b) {
     free(b->nodes);
     free(b->intern_ht);
+    free(b->probs_batch);
     free(b->prior_slab);
     memset(b, 0, sizeof(*b));
 }
@@ -230,10 +237,13 @@ void conch_beam_set_log_joint(conch_beam_t* b, bool is_log) {
     b->joint_is_log = is_log;
 }
 
+void conch_beam_set_joint_batch(conch_beam_t* b, conch_joint_batch_fn fn) {
+    b->joint_batch_fn = fn;
+}
+
 int conch_beam_step_frames(conch_beam_t* b, const float* enc_frames, int n_frames) {
     enum { MAX_B = 64, MAX_A = CONCH_BEAM_MAX_K * 4 };
     beam_hyp_t A[MAX_A], next_A[MAX_A], B[MAX_B];
-    float probs[CONCH_VOCAB_N];
     const int K = b->beam_size;
     const float pw = b->prior_weight;
 
@@ -251,13 +261,34 @@ int conch_beam_step_frames(conch_beam_t* b, const float* enc_frames, int n_frame
             float cutoff = fmaxf(best_a, best_b) - b->beam_width;
             int nNextA = 0;
 
+            const pred_cache_slot_t* preds[MAX_A];
+            const float* dec_ptrs[MAX_A];
+            int eval_idx[MAX_A];
+            int n_eval = 0;
             for (int i = 0; i < limitA; i++) {
-                const beam_hyp_t h = A[i];
-                if (h.score < cutoff) break;
-
-                const pred_cache_slot_t* pred = get_pred(b, h.curr_tok, h.prev_tok);
+                if (A[i].score < cutoff) break;
+                const pred_cache_slot_t* pred = get_pred(b, A[i].curr_tok, A[i].prev_tok);
                 if (!pred) return -1;
-                if (b->joint_fn(b->eng_ctx, ef, pred->dec_vec, probs) != 0) return -1;
+                preds[n_eval] = pred;
+                dec_ptrs[n_eval] = pred->dec_vec;
+                eval_idx[n_eval] = i;
+                n_eval++;
+            }
+            if (n_eval == 0) break;
+
+            if (b->joint_batch_fn) {
+                if (b->joint_batch_fn(b->eng_ctx, ef, dec_ptrs, n_eval, b->probs_batch) != 0) return -1;
+            } else {
+                for (int ei = 0; ei < n_eval; ei++) {
+                    if (b->joint_fn(b->eng_ctx, ef, dec_ptrs[ei],
+                                    b->probs_batch + (size_t)ei * CONCH_VOCAB_N) != 0) return -1;
+                }
+            }
+
+            for (int ei = 0; ei < n_eval; ei++) {
+                const beam_hyp_t h = A[eval_idx[ei]];
+                const pred_cache_slot_t* pred = preds[ei];
+                const float* probs = b->probs_batch + (size_t)ei * CONCH_VOCAB_N;
 
                 const bool is_log = b->joint_is_log;
                 float lp0 = is_log ? probs[0] : logf(fmaxf(probs[0], 1e-30f));
