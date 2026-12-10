@@ -5,6 +5,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#define CONCH_SPK_DIM 256
+
 typedef enum {
     CONCH_MODE_CONTINUOUS = 0,
     CONCH_MODE_SHORT      = 1,
@@ -26,6 +28,11 @@ typedef struct {
     float prior_w_pass2;       /* default 0.26 */
     float ac_weight;           /* default 1.0 */
     float lm_weight;           /* default 0.15 */
+    bool use_voice_match;
+    bool enroll_only;
+    const char* speaker_db_path;
+    const char* target_speaker;
+    float vm_thresh;
 } conch_config_t;
 
 typedef struct {
@@ -36,7 +43,23 @@ typedef struct {
     bool has_ep;
     float joint_aux[4];
     bool has_joint_aux;
+    bool has_speaker;
+    char* speaker_name;
+    float speaker_cos;
+    bool has_speaker_emb;
+    float speaker_emb[CONCH_SPK_DIM];
 } conch_result_t;
+
+typedef struct {
+    char* name;
+    float emb[CONCH_SPK_DIM];
+} conch_speaker_entry_t;
+
+typedef struct {
+    conch_speaker_entry_t* items;
+    int count;
+    int cap;
+} conch_speaker_db_t;
 
 typedef struct conch conch_t;
 
@@ -58,5 +81,15 @@ void conch_result_free(conch_result_t* res);
 
 /* Latest Unified Endpointer probabilities [speech, init_sil, pause, eos] (if enabled). */
 void conch_ep_probs(const conch_t* c, float out_probs4[4]);
+
+/* speaker id */
+int conch_speaker_db_load(conch_speaker_db_t* db, const char* path);
+int conch_speaker_db_save(const conch_speaker_db_t* db, const char* path);
+int conch_speaker_db_upsert(conch_speaker_db_t* db, const char* name, const float emb[CONCH_SPK_DIM]);
+int conch_speaker_db_delete(conch_speaker_db_t* db, const char* name);
+const float* conch_speaker_db_find(const conch_speaker_db_t* db, const char* name);
+const char* conch_speaker_db_match(const conch_speaker_db_t* db, const float emb[CONCH_SPK_DIM],
+                                   float thresh, float* out_cos);
+void conch_speaker_db_free(conch_speaker_db_t* db);
 
 #endif

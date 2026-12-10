@@ -16,15 +16,21 @@ typedef struct {
     bool use_rescore;
     bool use_ep;
     bool use_joint_aux;
+    bool use_speakerid;
 } conch_engine_opts_t;
 
 conch_engine_t* conch_engine_create(const conch_engine_opts_t* opts);
 void conch_engine_destroy(conch_engine_t* e);
 void conch_engine_reset(conch_engine_t* e);
 
-/* Voice Cleaner: raw_512 -> clean_512. Returns emitted frame count. */
-int conch_engine_enhancer_step(conch_engine_t* e, const float* raw512, int n_frames, float* out_512);
-int conch_engine_enhancer_flush(conch_engine_t* e, float* out_512);
+/* Voice Cleaner: raw_512 -> clean_512 (spk_emb256 optional, NULL = zeros). Returns emitted frame count. */
+int conch_engine_enhancer_step(conch_engine_t* e, const float* raw512, int n_frames,
+                               const float* spk_emb256, float* out_512);
+int conch_engine_enhancer_flush(conch_engine_t* e, const float* spk_emb256, float* out_512);
+
+/* Voice Match Speaker ID: raw_512 -> L2-normalized 256-dim embedding. */
+bool conch_engine_has_speakerid(const conch_engine_t* e);
+int conch_engine_speaker_step(conch_engine_t* e, const float* raw512, int n_frames, float out_emb256[256]);
 
 /* Unified Endpointer: feeds norm_512 frames; updates latest 4 probs [speech, init_sil, pause, eos]. */
 int conch_engine_ep_step(conch_engine_t* e, const float* norm512, int n_frames, float out_probs4[4]);

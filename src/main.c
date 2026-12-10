@@ -34,6 +34,12 @@ static void print_result(const conch_result_t* r, double dur_s, double elapsed_s
         print_json_escaped(r->pass1);
         fputs(",\"pass2\":", stdout);
         print_json_escaped(r->pass2);
+        if (r->has_speaker) {
+            fputs(",\"speaker\":", stdout);
+            if (r->speaker_name) print_json_escaped(r->speaker_name);
+            else fputs("null", stdout);
+            printf(",\"speaker_cos\":%.4f", r->speaker_cos);
+        }
         if (dur_s > 0.0) {
             printf(",\"audio_s\":%.3f,\"elapsed_ms\":%.1f,\"rtf\":%.4f",
                    dur_s, elapsed_s * 1000.0, elapsed_s / dur_s);
@@ -45,6 +51,9 @@ static void print_result(const conch_result_t* r, double dur_s, double elapsed_s
     printf("[Pass-1] %s\n", r->pass1);
     printf("[Pass-2] %s\n", r->pass2);
     printf("[Final ] %s\n", r->final_text);
+    if (r->has_speaker) {
+        printf("[VoiceM] %s (cos=%.3f)\n", r->speaker_name ? r->speaker_name : "Unknown", r->speaker_cos);
+    }
     if (r->has_ep) {
         printf("[EP    ] speech=%.3f, init_sil=%.3f, pause=%.3f, eos=%.3f\n",
                r->ep_probs[0], r->ep_probs[1], r->ep_probs[2], r->ep_probs[3]);
@@ -58,6 +67,34 @@ static void print_result(const conch_result_t* r, double dur_s, double elapsed_s
                dur_s, elapsed_s * 1000.0, elapsed_s / dur_s, dur_s / elapsed_s);
     }
     fflush(stdout);
+}
+
+static int save_enrollment(const conch_result_t* r, const char* enroll_name,
+                           const char* db_path, bool jsonl) {
+    if (!r->has_speaker_emb) {
+        fprintf(stderr, "Enrollment failed: no speech frames processed.\n");
+        return 1;
+    }
+    conch_speaker_db_t db;
+    conch_speaker_db_load(&db, db_path);
+    if (conch_speaker_db_upsert(&db, enroll_name, r->speaker_emb) != 0 ||
+        conch_speaker_db_save(&db, db_path) != 0) {
+        conch_speaker_db_free(&db);
+        fprintf(stderr, "Failed saving speaker DB: %s\n", db_path);
+        return 1;
+    }
+    conch_speaker_db_free(&db);
+    if (jsonl) {
+        fputs("{\"type\":\"enrolled\",\"speaker\":", stdout);
+        print_json_escaped(enroll_name);
+        fputs(",\"db\":", stdout);
+        print_json_escaped(db_path);
+        fputs("}\n", stdout);
+    } else {
+        printf("[Enrolled] Saved speaker profile '%s' to %s\n", enroll_name, db_path);
+    }
+    fflush(stdout);
+    return 0;
 }
 
 static int16_t* load_wav_s16_16k(const char* path, int* out_samples) {
@@ -122,14 +159,14 @@ static size_t read_exact_stdin(void* dst, size_t nbytes) {
 }
 
 static int run_wav(conch_t* c, const char* path, bool stream_sim, int chunk_ms,
-                   bool run_pass2, bool jsonl) {
+                   bool run_pass2, bool jsonl, const char* enroll_name, const char* speaker_db) {
     int n_samples = 0;
     int16_t* pcm = load_wav_s16_16k(path, &n_samples);
     if (!pcm) return 1;
 
     double dur = (double)n_samples / 16000.0;
     double t0 = now_sec();
-    if (stream_sim) {
+    if (stream_sim && !enroll_name) {
         int step = (16000 * chunk_ms) / 1000;
         if (step < 160) step = 160;
         char p1[4096], p2[4096], last_p1[4096] = "";
@@ -158,14 +195,21 @@ static int run_wav(conch_t* c, const char* path, bool stream_sim, int chunk_ms,
     conch_result_t res;
     conch_flush(c, &res);
     double dt = now_sec() - t0;
-    print_result(&res, dur, dt, jsonl);
+
+    int rc = 0;
+    if (enroll_name) {
+        rc = save_enrollment(&res, enroll_name, speaker_db, jsonl);
+    } else {
+        print_result(&res, dur, dt, jsonl);
+    }
     conch_result_free(&res);
     free(pcm);
-    return 0;
+    return rc;
 }
 
 static int run_stdin(conch_t* c, bool use_vad, int silence_ms, float vad_rms, float mic_gain,
-                     bool run_pass2, bool use_ep, bool jsonl) {
+                     bool run_pass2, bool use_ep, bool jsonl,
+                     const char* enroll_name, const char* speaker_db) {
     enum { CHUNK_SAMPLES = 960, PREROLL_N = 7 }; /* 60ms chunks, 420ms pre-roll */
     int16_t raw_i16[CHUNK_SAMPLES];
     float preroll[PREROLL_N][CHUNK_SAMPLES];
@@ -183,9 +227,11 @@ static int run_stdin(conch_t* c, bool use_vad, int silence_ms, float vad_rms, fl
         }
         conch_result_t res;
         conch_flush(c, &res);
-        print_result(&res, (double)total / 16000.0, now_sec() - t0, jsonl);
+        int rc = 0;
+        if (enroll_name) rc = save_enrollment(&res, enroll_name, speaker_db, jsonl);
+        else print_result(&res, (double)total / 16000.0, now_sec() - t0, jsonl);
         conch_result_free(&res);
-        return 0;
+        return rc;
     }
 
     int silence_needed = silence_ms / 60;
@@ -228,7 +274,6 @@ static int run_stdin(conch_t* c, bool use_vad, int silence_ms, float vad_rms, fl
                 if (pr_len < PREROLL_N) pr_len++;
             }
             if (calib_n == 8) {
-                /* simple sort for median */
                 for (int i = 0; i < 8; i++)
                     for (int j = i + 1; j < 8; j++)
                         if (calib[j] < calib[i]) { float t = calib[i]; calib[i] = calib[j]; calib[j] = t; }
@@ -304,7 +349,7 @@ static int run_stdin(conch_t* c, bool use_vad, int silence_ms, float vad_rms, fl
         }
 
         int upd = conch_accept_pcm_f32(c, scaled, n, run_pass2, p1, sizeof(p1), p2, sizeof(p2));
-        if (upd > 0 && strcmp(p1, last_p1) != 0) {
+        if (!enroll_name && upd > 0 && strcmp(p1, last_p1) != 0) {
             if (jsonl) {
                 fputs("{\"type\":\"partial\",\"pass1\":", stdout);
                 print_json_escaped(p1);
@@ -329,6 +374,11 @@ static int run_stdin(conch_t* c, bool use_vad, int silence_ms, float vad_rms, fl
             if (speech_chunks >= 3) {
                 conch_result_t res;
                 conch_flush(c, &res);
+                if (enroll_name) {
+                    int rc = save_enrollment(&res, enroll_name, speaker_db, jsonl);
+                    conch_result_free(&res);
+                    return rc;
+                }
                 if (res.final_text[0]) {
                     print_result(&res, (double)(speech_chunks + silent_chunks) * 0.060,
                                  now_sec() - utt_t0, jsonl);
@@ -347,6 +397,11 @@ static int run_stdin(conch_t* c, bool use_vad, int silence_ms, float vad_rms, fl
         conch_result_t res;
         conch_flush(c, &res);
         if (!jsonl) fputs("\r\x1b[2K", stdout);
+        if (enroll_name) {
+            int rc = save_enrollment(&res, enroll_name, speaker_db, jsonl);
+            conch_result_free(&res);
+            return rc;
+        }
         if (res.final_text[0]) print_result(&res, 0.0, now_sec() - utt_t0, jsonl);
         conch_result_free(&res);
     }
@@ -355,7 +410,7 @@ static int run_stdin(conch_t* c, bool use_vad, int silence_ms, float vad_rms, fl
 
 static void usage(const char* argv0) {
     fprintf(stderr,
-        "Usage: %s <SODAModels_dir> (--wav <file.wav> | --stdin) [options]\n"
+        "Usage: %s <model_dir_or_bin> (--wav <file.wav> | --stdin) [options]\n"
         "  --mode continuous|short|natcon   ASR mode (default: continuous)\n"
         "  --vocab <vocab.bin>              Override exported CNCHVOC1 vocab file\n"
         "  --enhancer / --no-enhancer       Force VOICE_CLEANER on/off (default: auto)\n"
@@ -368,6 +423,13 @@ static void usage(const char* argv0) {
         "  --spoken-punct                   Convert {period}/{comma}/... macros\n"
         "  --ep                             Enable Unified Endpointer\n"
         "  --threads <N>                    Worker threads 1..8 (default: 1)\n"
+        "  --enroll <name>                  Enroll speaker profile into --speaker-db and exit\n"
+        "  --voice-match                    Enable speaker ID + live VOICE_CLEANER conditioning\n"
+        "  --speaker-db <path>              Speaker profile DB file (default: speakers.db)\n"
+        "  --target-speaker <name>          Pin VOICE_CLEANER to an enrolled profile from frame 0\n"
+        "  --vm-thresh <float>              Voice match cosine threshold (default: 0.50)\n"
+        "  --list-speakers                  List enrolled speakers in --speaker-db and exit\n"
+        "  --delete-speaker <name>          Remove speaker from --speaker-db and exit\n"
         "  --stream-sim                     Feed --wav in --chunk-ms chunks\n"
         "  --chunk-ms <ms>                  Chunk size for --stream-sim (default: 60)\n"
         "  --vad / --no-vad                 Enable/disable VAD+AGC on --stdin (default: on)\n"
@@ -380,7 +442,14 @@ static void usage(const char* argv0) {
 
 int main(int argc, char** argv) {
     if (argc < 2) { usage(argv[0]); return 2; }
+
     const char* model_dir = NULL;
+    int opt_start = 1;
+    if (strncmp(argv[1], "--", 2) != 0) {
+        model_dir = argv[1];
+        opt_start = 2;
+    }
+
     const char* wav_path = NULL;
     bool use_stdin = false;
     bool stream_sim = false;
@@ -392,10 +461,13 @@ int main(int argc, char** argv) {
     float mic_gain = 0.0f;
     bool jsonl = false;
 
-    model_dir = argv[1];
+    const char* enroll_name = NULL;
+    const char* delete_speaker = NULL;
+    bool list_speakers = false;
+
     conch_config_t cfg = conch_config_default(model_dir);
 
-    for (int i = 2; i < argc; i++) {
+    for (int i = opt_start; i < argc; i++) {
         const char* a = argv[i];
         if (strcmp(a, "--wav") == 0 && i + 1 < argc) wav_path = argv[++i];
         else if (strcmp(a, "--stdin") == 0) use_stdin = true;
@@ -418,6 +490,13 @@ int main(int argc, char** argv) {
         else if (strcmp(a, "--spoken-punct") == 0) cfg.spoken_punct = true;
         else if (strcmp(a, "--ep") == 0) cfg.use_ep = true;
         else if (strcmp(a, "--threads") == 0 && i + 1 < argc) cfg.enc_threads = atoi(argv[++i]);
+        else if (strcmp(a, "--enroll") == 0 && i + 1 < argc) { enroll_name = argv[++i]; cfg.enroll_only = true; }
+        else if (strcmp(a, "--voice-match") == 0) cfg.use_voice_match = true;
+        else if (strcmp(a, "--speaker-db") == 0 && i + 1 < argc) cfg.speaker_db_path = argv[++i];
+        else if (strcmp(a, "--target-speaker") == 0 && i + 1 < argc) cfg.target_speaker = argv[++i];
+        else if (strcmp(a, "--vm-thresh") == 0 && i + 1 < argc) cfg.vm_thresh = (float)atof(argv[++i]);
+        else if (strcmp(a, "--list-speakers") == 0) list_speakers = true;
+        else if (strcmp(a, "--delete-speaker") == 0 && i + 1 < argc) delete_speaker = argv[++i];
         else if (strcmp(a, "--stream-sim") == 0) stream_sim = true;
         else if (strcmp(a, "--chunk-ms") == 0 && i + 1 < argc) chunk_ms = atoi(argv[++i]);
         else if (strcmp(a, "--vad") == 0) use_vad = true;
@@ -426,19 +505,62 @@ int main(int argc, char** argv) {
         else if (strcmp(a, "--silence-ms") == 0 && i + 1 < argc) silence_ms = atoi(argv[++i]);
         else if (strcmp(a, "--mic-gain") == 0 && i + 1 < argc) mic_gain = (float)atof(argv[++i]);
         else if (strcmp(a, "--jsonl") == 0) jsonl = true;
+        else if (strcmp(a, "--help") == 0 || strcmp(a, "-h") == 0) { usage(argv[0]); return 0; }
         else { fprintf(stderr, "Unknown option: %s\n", a); usage(argv[0]); return 2; }
     }
 
-    if (!wav_path && !use_stdin) { usage(argv[0]); return 2; }
+    if (list_speakers) {
+        conch_speaker_db_t db;
+        conch_speaker_db_load(&db, cfg.speaker_db_path);
+        if (jsonl) {
+            fputs("{\"type\":\"speakers\",\"speakers\":[", stdout);
+            for (int i = 0; i < db.count; i++) {
+                if (i) putchar(',');
+                print_json_escaped(db.items[i].name);
+            }
+            fputs("]}\n", stdout);
+        } else {
+            for (int i = 0; i < db.count; i++) puts(db.items[i].name);
+        }
+        conch_speaker_db_free(&db);
+        return 0;
+    }
+
+    if (delete_speaker) {
+        conch_speaker_db_t db;
+        conch_speaker_db_load(&db, cfg.speaker_db_path);
+        int deleted = (conch_speaker_db_delete(&db, delete_speaker) == 0);
+        if (deleted && conch_speaker_db_save(&db, cfg.speaker_db_path) != 0) {
+            conch_speaker_db_free(&db);
+            fprintf(stderr, "Failed saving speaker DB: %s\n", cfg.speaker_db_path);
+            return 1;
+        }
+        conch_speaker_db_free(&db);
+        if (!deleted) {
+            fprintf(stderr, "Speaker not found: %s\n", delete_speaker);
+            return 1;
+        }
+        if (jsonl) {
+            fputs("{\"type\":\"deleted\",\"speaker\":", stdout);
+            print_json_escaped(delete_speaker);
+            fputs("}\n", stdout);
+        } else {
+            printf("Deleted speaker '%s' from %s\n", delete_speaker, cfg.speaker_db_path);
+        }
+        return 0;
+    }
+
+    if (!model_dir || (!wav_path && !use_stdin)) { usage(argv[0]); return 2; }
 
     conch_t* c = conch_create(&cfg);
     if (!c) return 1;
 
     int rc = 0;
     if (wav_path) {
-        rc = run_wav(c, wav_path, stream_sim, chunk_ms, run_pass2_live, jsonl);
+        rc = run_wav(c, wav_path, stream_sim, chunk_ms, run_pass2_live, jsonl, enroll_name, cfg.speaker_db_path);
     } else {
-        rc = run_stdin(c, use_vad, silence_ms, vad_rms, mic_gain, run_pass2_live, cfg.use_ep, jsonl);
+        rc = run_stdin(c, use_vad, silence_ms, vad_rms, mic_gain, run_pass2_live, cfg.use_ep, jsonl,
+                       enroll_name, cfg.speaker_db_path);
     }
 
     conch_destroy(c);

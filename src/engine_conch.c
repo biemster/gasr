@@ -40,7 +40,8 @@ enum {
     OP_PAD, OP_TILE, OP_EXPAND_DIMS, OP_SQUEEZE, OP_PACK,
     OP_SHAPE, OP_RANGE, OP_FILL, OP_FLOOR_DIV,
     OP_CUMSUM, OP_TOPK_V2,
-    OP_FUSED_SILU, OP_FUSED_LAYERNORM, OP_GATHER_F32
+    OP_FUSED_SILU, OP_FUSED_LAYERNORM, OP_GATHER_F32,
+    OP_L2_NORM, OP_UNPACK
 };
 
 #pragma pack(push, 1)
@@ -1717,6 +1718,45 @@ static int exec_graph(rt_graph_t* g) {
             free(items);
             break;
         }
+        case OP_L2_NORM: {
+            if (dyn && ensure_rt_tensor(o0, t0->dims, t0->ndim, DT_F32) != 0) return -1;
+            int D = t0->dims[t0->ndim - 1], M = (int)(t0->numel / (size_t)D);
+            const float* src = (const float*)t0->data;
+            float* dst = (float*)o0->data;
+            for (int m = 0; m < M; m++) {
+                const float* xr = src + (size_t)m * D;
+                float* yr = dst + (size_t)m * D;
+                float sq = 0.0f;
+                for (int j = 0; j < D; j++) sq += xr[j] * xr[j];
+                float inv = 1.0f / sqrtf(sq > 1e-12f ? sq : 1e-12f);
+                for (int j = 0; j < D; j++) {
+                    float v = xr[j] * inv;
+                    yr[j] = (op->p[0] == 1 && v < 0.0f) ? 0.0f : v;
+                }
+            }
+            break;
+        }
+        case OP_UNPACK: {
+            int ax = op->p[1]; if (ax < 0) ax += t0->ndim;
+            int k = op->n_out;
+            size_t outer = 1, inner = dtype_bytes(t0->dtype);
+            for (int a = 0; a < ax; a++) outer *= (size_t)t0->dims[a];
+            for (int a = ax + 1; a < t0->ndim; a++) inner *= (size_t)t0->dims[a];
+            size_t in_ax_bytes = (size_t)t0->dims[ax] * inner;
+            for (int s = 0; s < k; s++) {
+                rt_tensor_t* os_t = &g->t[outs[s]];
+                if (dyn) {
+                    int32_t od[4] = {1, 1, 1, 1}; uint8_t ond = (uint8_t)(t0->ndim > 1 ? t0->ndim - 1 : 1);
+                    for (int a = 0, p = 0; a < t0->ndim; a++) if (a != ax) od[p++] = t0->dims[a];
+                    if (ensure_rt_tensor(os_t, od, ond, t0->dtype) != 0) return -1;
+                }
+                for (size_t o = 0; o < outer; o++) {
+                    memcpy((uint8_t*)os_t->data + o * inner,
+                           (const uint8_t*)t0->data + o * in_ax_bytes + (size_t)s * inner, inner);
+                }
+            }
+            break;
+        }
         default:
             fprintf(stderr, "engine_conch: unsupported opcode %u\n", op->opcode);
             return -1;
@@ -1965,6 +2005,11 @@ struct conch_engine {
 
     bool has_rescore_ac, has_rescore_lm;
     rt_graph_t rescore_ac, rescore_lm;
+
+    bool has_speakerid;
+    rt_graph_t speakerid;
+    float spk_last_emb[256];
+    bool has_spk_emb;
 };
 
 static int load_graph_by_name(const uint8_t* base, size_t map_sz, const bin_blob_t* blobs,
@@ -2116,6 +2161,10 @@ conch_engine_t* conch_engine_create(const conch_engine_opts_t* opts) {
         e->has_ep = (load_graph_by_name(e->map_base, e->map_size, blobs, ghdrs, n_graphs,
                                         "ep", 1, 0, NULL, &e->ep) == 0);
     }
+    if (opts->use_speakerid) {
+        e->has_speakerid = (load_graph_by_name(e->map_base, e->map_size, blobs, ghdrs, n_graphs,
+                                               "speakerid", 1, 0, NULL, &e->speakerid) == 0);
+    }
     if (opts->use_rescore) {
         e->has_rescore_ac = (load_graph_by_name(e->map_base, e->map_size, blobs, ghdrs, n_graphs,
                                                 "rescore_ac", 1, 0, NULL, &e->rescore_ac) == 0);
@@ -2141,6 +2190,7 @@ void conch_engine_destroy(conch_engine_t* e) {
     if (e->has_joint_aux) free_graph(&e->joint_aux);
     if (e->has_enhancer) free_graph(&e->enhancer);
     if (e->has_ep) free_graph(&e->ep);
+    if (e->has_speakerid) free_graph(&e->speakerid);
     if (e->has_rescore_ac) free_graph(&e->rescore_ac);
     if (e->has_rescore_lm) free_graph(&e->rescore_lm);
     pool_destroy(e->pool);
@@ -2163,20 +2213,31 @@ void conch_engine_reset(conch_engine_t* e) {
         e->ep_last_probs[0] = 0.0f; e->ep_last_probs[1] = 1.0f;
         e->ep_last_probs[2] = 0.0f; e->ep_last_probs[3] = 0.0f;
     }
+    if (e->has_speakerid) {
+        graph_reset(&e->speakerid);
+        memset(e->spk_last_emb, 0, sizeof(e->spk_last_emb));
+        e->has_spk_emb = false;
+    }
 }
 
-static int run_vc_pair(conch_engine_t* e, const float* f0, const float* f1, float* out_pair) {
+static int run_vc_pair(conch_engine_t* e, const float* f0, const float* f1,
+                       const float* spk_emb256, float* out_pair) {
     float blk[2 * 1280];
     memset(blk, 0, sizeof(blk));
     memcpy(blk + 0, f0, 512 * sizeof(float));
     memcpy(blk + 512, e->vc_prev_raw, 512 * sizeof(float));
     memcpy(blk + 1280, f1, 512 * sizeof(float));
     memcpy(blk + 1280 + 512, f0, 512 * sizeof(float));
+    if (spk_emb256) {
+        memcpy(blk + 1024, spk_emb256, 256 * sizeof(float));
+        memcpy(blk + 1280 + 1024, spk_emb256, 256 * sizeof(float));
+    }
     memcpy(e->vc_prev_raw, f1, 512 * sizeof(float));
     return graph_run_chunk(&e->enhancer, blk, out_pair);
 }
 
-int conch_engine_enhancer_step(conch_engine_t* e, const float* raw512, int n_frames, float* out_512) {
+int conch_engine_enhancer_step(conch_engine_t* e, const float* raw512, int n_frames,
+                               const float* spk_emb256, float* out_512) {
     if (!e->has_enhancer || n_frames <= 0) return 0;
     int emitted = 0;
     for (int i = 0; i < n_frames; i++) {
@@ -2185,7 +2246,7 @@ int conch_engine_enhancer_step(conch_engine_t* e, const float* raw512, int n_fra
             memcpy(e->vc_pending, cur, 512 * sizeof(float));
             e->vc_has_pending = true;
         } else {
-            if (run_vc_pair(e, e->vc_pending, cur, out_512 + (size_t)emitted * 512) != 0) return -1;
+            if (run_vc_pair(e, e->vc_pending, cur, spk_emb256, out_512 + (size_t)emitted * 512) != 0) return -1;
             e->vc_has_pending = false;
             emitted += 2;
         }
@@ -2193,12 +2254,29 @@ int conch_engine_enhancer_step(conch_engine_t* e, const float* raw512, int n_fra
     return emitted;
 }
 
-int conch_engine_enhancer_flush(conch_engine_t* e, float* out_512) {
+int conch_engine_enhancer_flush(conch_engine_t* e, const float* spk_emb256, float* out_512) {
     if (!e->has_enhancer || !e->vc_has_pending) return 0;
     float zeros[512] = {0}, tmp[2 * 512];
-    if (run_vc_pair(e, e->vc_pending, zeros, tmp) != 0) return -1;
+    if (run_vc_pair(e, e->vc_pending, zeros, spk_emb256, tmp) != 0) return -1;
     memcpy(out_512, tmp, 512 * sizeof(float));
     e->vc_has_pending = false;
+    return 1;
+}
+
+bool conch_engine_has_speakerid(const conch_engine_t* e) {
+    return e->has_speakerid;
+}
+
+int conch_engine_speaker_step(conch_engine_t* e, const float* raw512, int n_frames, float out_emb256[256]) {
+    if (!e->has_speakerid || n_frames <= 0) {
+        if (out_emb256 && e->has_spk_emb) memcpy(out_emb256, e->spk_last_emb, sizeof(e->spk_last_emb));
+        return e->has_spk_emb ? 1 : 0;
+    }
+    for (int f = 0; f < n_frames; f++) {
+        if (graph_run_chunk(&e->speakerid, raw512 + (size_t)f * 512, e->spk_last_emb) != 0) return -1;
+        e->has_spk_emb = true;
+    }
+    if (out_emb256) memcpy(out_emb256, e->spk_last_emb, sizeof(e->spk_last_emb));
     return 1;
 }
 

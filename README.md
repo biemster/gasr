@@ -125,3 +125,15 @@ gasr <model_dir_or_bin> (--wav <file.wav> | --stdin) [options]
 | `--silence-ms <ms>` | `750` | Trailing silence duration before flushing and resetting the utterance state. |
 | `--mic-gain <float>` | `0` (auto) | Fixed PCM gain multiplier. When `0`, applies peak-safe speech-gated AGC targeting `RMS ~ 2200` (clamped to avoid clipping `> 30000`). |
 | `--jsonl` | off | Emit newline-delimited JSON events (`{"type":"partial","pass1":"..."}` and `{"type":"final","text":"...","pass1":"...","pass2":"...","audio_s":...,"elapsed_ms":...,"rtf":...}`). |
+
+### Speaker Recognition & Voice Cleaner (`SODA_speakerid`)
+
+| Flag | Default | Description |
+| :--- | :--- | :--- |
+| `--enroll <name>` | — | Enroll speaker embedding from `--wav` or `--stdin` into `--speaker-db` and exit. |
+| `--voice-match` | off | Identify the active speaker against `--speaker-db` and feed live embeddings into `VOICE_CLEANER` (when enhancer is active). Emits `"speaker"` & `"speaker_cos"` in `--jsonl`. |
+| `--speaker-db <path>` | `speakers.db` | Path to speaker profile database file. |
+| `--target-speaker <name>` | — | Condition `VOICE_CLEANER` from frame 0 on an enrolled speaker profile from `--speaker-db`. |
+| `--vm-thresh <float>` | `0.50` | Minimum cosine similarity (`0..1`) required for `--voice-match` identification. |
+| `--list-speakers` | — | List enrolled speaker names in `--speaker-db` and exit. |
+| `--delete-speaker <name>` | — | Remove an enrolled speaker from `--speaker-db` and exit. |

@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <math.h>
 
 #define LOOKAHEAD_FRAMES 15
 #define TEXT_BUF_CAP     8192
@@ -60,6 +61,13 @@ struct conch {
     float* scratch_ef1;
     float* scratch_cf;
     int scratch_frame_cap;
+
+    /* speaker id */
+    conch_speaker_db_t spk_db;
+    float vm_emb[CONCH_SPK_DIM];
+    bool has_vm_emb;
+    float target_emb[CONCH_SPK_DIM];
+    bool has_target_emb;
 };
 
 static bool file_exists(const char* p) {
@@ -108,6 +116,11 @@ conch_config_t conch_config_default(const char* model_dir) {
         .prior_w_pass2 = 0.26f,
         .ac_weight = 1.0f,
         .lm_weight = 0.15f,
+        .use_voice_match = false,
+        .enroll_only = false,
+        .speaker_db_path = "speakers.db",
+        .target_speaker = NULL,
+        .vm_thresh = 0.50f,
     };
 }
 
@@ -157,10 +170,30 @@ conch_t* conch_create(const conch_config_t* cfg) {
         .use_rescore = c->cfg.use_rescore,
         .use_ep = c->cfg.use_ep,
         .use_joint_aux = (c->cfg.mode == CONCH_MODE_NATCON),
+        .use_speakerid = (c->cfg.use_voice_match || c->cfg.enroll_only),
     };
     c->eng = conch_engine_create(&eopts);
     if (!c->eng) {
         fprintf(stderr, "conch: failed to initialize TFLite models from %s\n", c->cfg.model_dir);
+        goto fail;
+    }
+
+    if ((c->cfg.use_voice_match || c->cfg.target_speaker) && c->cfg.speaker_db_path) {
+        conch_speaker_db_load(&c->spk_db, c->cfg.speaker_db_path);
+    }
+    if (c->cfg.target_speaker) {
+        const float* te = conch_speaker_db_find(&c->spk_db, c->cfg.target_speaker);
+        if (te) {
+            memcpy(c->target_emb, te, sizeof(c->target_emb));
+            c->has_target_emb = true;
+        } else {
+            fprintf(stderr, "conch: warning: target speaker '%s' not found in %s\n",
+                    c->cfg.target_speaker, c->cfg.speaker_db_path ? c->cfg.speaker_db_path : "(none)");
+        }
+    }
+    if ((c->cfg.use_voice_match || c->cfg.enroll_only) && !conch_engine_has_speakerid(c->eng)) {
+        fprintf(stderr, "conch: speakerid model not available in %s (re-export with voice_match/SODA_speakerid.tflite)\n",
+                c->cfg.model_dir);
         goto fail;
     }
 
@@ -192,6 +225,7 @@ void conch_destroy(conch_t* c) {
     conch_beam_free(&c->beam2);
     conch_engine_destroy(c->eng);
     conch_vocab_free(&c->vocab);
+    conch_speaker_db_free(&c->spk_db);
     free(c->ef1_hist.data);
     free(c->casc_frames.data);
     free(c->scratch_raw512);
@@ -208,6 +242,7 @@ void conch_reset(conch_t* c) {
     conch_engine_reset(c->eng);
     conch_beam_reset(&c->beam1);
     conch_beam_reset(&c->beam2);
+    c->has_vm_emb = false; memset(c->vm_emb, 0, sizeof(c->vm_emb));
     c->pass2_ran_live = false;
     c->casc_seen = 0;
     c->ef1_hist.rows = 0;
@@ -247,16 +282,43 @@ int conch_accept_pcm_f32(conch_t* c, const float* pcm, int n_samples, bool run_p
     int n_raw = conch_dsp_process_raw512(&c->dsp, pcm, n_samples, c->scratch_raw512, NULL, max_raw);
     if (n_raw <= 0) return 0;
 
-    const float* mel_asr = c->scratch_raw512;
-    int n_mel = n_raw;
-    if (c->cfg.use_enhancer != 0) {
-        int ne = conch_engine_enhancer_step(c->eng, c->scratch_raw512, n_raw, c->scratch_clean512);
-        if (ne < 0) return -1;
-        if (ne > 0) { mel_asr = c->scratch_clean512; n_mel = ne; }
-        else if (c->cfg.mode != CONCH_MODE_CONTINUOUS || c->cfg.use_enhancer > 0) {
-            /* Enhancer buffers odd frames until next pair */
-            n_mel = 0;
+    if (c->cfg.enroll_only) {
+        if (conch_engine_speaker_step(c->eng, c->scratch_raw512, n_raw, c->vm_emb) > 0) {
+            c->has_vm_emb = true;
         }
+        return 0;
+    }
+
+    const float* mel_asr = c->scratch_raw512;
+    int n_mel = 0;
+    bool enh_on = (c->cfg.use_enhancer < 0)
+        ? (c->cfg.mode != CONCH_MODE_CONTINUOUS)
+        : (c->cfg.use_enhancer > 0);
+
+    if (enh_on) {
+        int ne_total = 0;
+        for (int f = 0; f < n_raw; f++) {
+            const float* raw_f = c->scratch_raw512 + (size_t)f * 512;
+            if (c->cfg.use_voice_match) {
+                if (conch_engine_speaker_step(c->eng, raw_f, 1, c->vm_emb) > 0) {
+                    c->has_vm_emb = true;
+                }
+            }
+            const float* spk_vec = c->has_target_emb ? c->target_emb : (c->has_vm_emb ? c->vm_emb : NULL);
+            int ne = conch_engine_enhancer_step(c->eng, raw_f, 1, spk_vec,
+                                                c->scratch_clean512 + (size_t)ne_total * 512);
+            if (ne < 0) return -1;
+            ne_total += ne;
+        }
+        mel_asr = c->scratch_clean512;
+        n_mel = ne_total;
+    } else {
+        if (c->cfg.use_voice_match) {
+            if (conch_engine_speaker_step(c->eng, c->scratch_raw512, n_raw, c->vm_emb) > 0) {
+                c->has_vm_emb = true;
+            }
+        }
+        n_mel = n_raw;
     }
 
     int n_feat = 0;
@@ -319,11 +381,23 @@ int conch_accept_pcm_s16(conch_t* c, const int16_t* pcm, int n_samples, bool run
 
 int conch_flush(conch_t* c, conch_result_t* out) {
     memset(out, 0, sizeof(*out));
+    if (c->cfg.enroll_only) {
+        out->pass1 = strdup("");
+        out->pass2 = strdup("");
+        out->final_text = strdup("");
+        if (c->has_vm_emb) {
+            out->has_speaker_emb = true;
+            memcpy(out->speaker_emb, c->vm_emb, sizeof(c->vm_emb));
+        }
+        return 0;
+    }
+
     float tail_feat[4 * 1024];
     int n_tail = 0;
 
     float cl_rem[2 * 512];
-    int n_cl = conch_engine_enhancer_flush(c->eng, cl_rem);
+    const float* spk_vec = c->has_target_emb ? c->target_emb : (c->has_vm_emb ? c->vm_emb : NULL);
+    int n_cl = conch_engine_enhancer_flush(c->eng, spk_vec, cl_rem);
     if (n_cl > 0) {
         float norm_rem[2 * 512];
         int nf = conch_dsp_normalize_and_stack(&c->dsp, cl_rem, n_cl, norm_rem, tail_feat);
@@ -427,11 +501,23 @@ int conch_flush(conch_t* c, conch_result_t* out) {
         out->has_joint_aux = true;
         memcpy(out->joint_aux, c->last_aux, sizeof(c->last_aux));
     }
+    if (c->has_vm_emb) {
+        out->has_speaker_emb = true;
+        memcpy(out->speaker_emb, c->vm_emb, sizeof(c->vm_emb));
+        if (c->cfg.use_voice_match) {
+            float cos = 0.0f;
+            const char* nm = conch_speaker_db_match(&c->spk_db, c->vm_emb, c->cfg.vm_thresh, &cos);
+            out->has_speaker = true;
+            out->speaker_cos = cos;
+            out->speaker_name = nm ? strdup(nm) : NULL;
+        }
+    }
     return 0;
 }
 
 void conch_result_free(conch_result_t* res) {
     if (!res) return;
+    free(res->speaker_name);
     free(res->pass1);
     free(res->pass2);
     free(res->final_text);
@@ -440,4 +526,118 @@ void conch_result_free(conch_result_t* res) {
 
 void conch_ep_probs(const conch_t* c, float out_probs4[4]) {
     memcpy(out_probs4, c->ep_probs, sizeof(c->ep_probs));
+}
+
+static void l2_norm_256(float emb[CONCH_SPK_DIM]) {
+    double sq = 0.0;
+    for (int i = 0; i < CONCH_SPK_DIM; i++) sq += (double)emb[i] * (double)emb[i];
+    float inv = (sq > 1e-24) ? (float)(1.0 / sqrt(sq)) : 0.0f;
+    for (int i = 0; i < CONCH_SPK_DIM; i++) emb[i] *= inv;
+}
+
+int conch_speaker_db_load(conch_speaker_db_t* db, const char* path) {
+    memset(db, 0, sizeof(*db));
+    FILE* f = fopen(path, "r");
+    if (!f) return 0; /* missing DB = empty DB */
+    char line[8192];
+    while (fgets(line, sizeof(line), f)) {
+        if (line[0] == '#' || line[0] == '\n' || line[0] == '\r') continue;
+        char* tab = strchr(line, '\t');
+        if (!tab) continue;
+        *tab = '\0';
+        float emb[CONCH_SPK_DIM];
+        char* p = tab + 1;
+        int ok = 1;
+        for (int i = 0; i < CONCH_SPK_DIM; i++) {
+            char* endp = NULL;
+            emb[i] = strtof(p, &endp);
+            if (endp == p) { ok = 0; break; }
+            p = endp;
+        }
+        if (ok) conch_speaker_db_upsert(db, line, emb);
+    }
+    fclose(f);
+    return 0;
+}
+
+int conch_speaker_db_save(const conch_speaker_db_t* db, const char* path) {
+    char tmp[1280];
+    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    FILE* f = fopen(tmp, "w");
+    if (!f) return -1;
+    fputs("# gasr speaker profiles v1 (dim=256)\n", f);
+    for (int i = 0; i < db->count; i++) {
+        fprintf(f, "%s\t", db->items[i].name);
+        for (int j = 0; j < CONCH_SPK_DIM; j++) {
+            fprintf(f, "%s%.7g", j ? " " : "", db->items[i].emb[j]);
+        }
+        fputc('\n', f);
+    }
+    if (fclose(f) != 0) return -1;
+    return rename(tmp, path);
+}
+
+int conch_speaker_db_upsert(conch_speaker_db_t* db, const char* name, const float emb[CONCH_SPK_DIM]) {
+    float norm_e[CONCH_SPK_DIM];
+    memcpy(norm_e, emb, sizeof(norm_e));
+    l2_norm_256(norm_e);
+    for (int i = 0; i < db->count; i++) {
+        if (strcmp(db->items[i].name, name) == 0) {
+            memcpy(db->items[i].emb, norm_e, sizeof(norm_e));
+            return 0;
+        }
+    }
+    if (db->count >= db->cap) {
+        int ncap = db->cap ? db->cap * 2 : 8;
+        conch_speaker_entry_t* ni = (conch_speaker_entry_t*)realloc(
+            db->items, (size_t)ncap * sizeof(conch_speaker_entry_t));
+        if (!ni) return -1;
+        db->items = ni; db->cap = ncap;
+    }
+    db->items[db->count].name = strdup(name);
+    memcpy(db->items[db->count].emb, norm_e, sizeof(norm_e));
+    db->count++;
+    return 0;
+}
+
+int conch_speaker_db_delete(conch_speaker_db_t* db, const char* name) {
+    for (int i = 0; i < db->count; i++) {
+        if (strcmp(db->items[i].name, name) == 0) {
+            free(db->items[i].name);
+            if (i < db->count - 1) db->items[i] = db->items[db->count - 1];
+            db->count--;
+            return 0;
+        }
+    }
+    return -1;
+}
+
+const float* conch_speaker_db_find(const conch_speaker_db_t* db, const char* name) {
+    if (!db || !name) return NULL;
+    for (int i = 0; i < db->count; i++) {
+        if (strcmp(db->items[i].name, name) == 0) return db->items[i].emb;
+    }
+    return NULL;
+}
+
+const char* conch_speaker_db_match(const conch_speaker_db_t* db, const float emb[CONCH_SPK_DIM],
+                                   float thresh, float* out_cos) {
+    if (out_cos) *out_cos = 0.0f;
+    if (!db || db->count == 0) return NULL;
+    const char* best_name = NULL;
+    float best_cos = -2.0f;
+    for (int i = 0; i < db->count; i++) {
+        double d = 0.0;
+        for (int j = 0; j < CONCH_SPK_DIM; j++) d += (double)emb[j] * (double)db->items[i].emb[j];
+        if ((float)d > best_cos) { best_cos = (float)d; best_name = db->items[i].name; }
+    }
+    if (out_cos) *out_cos = best_cos;
+    return (best_cos >= thresh) ? best_name : NULL;
+}
+
+void conch_speaker_db_free(conch_speaker_db_t* db) {
+    if (!db) return;
+    for (int i = 0; i < db->count; i++) free(db->items[i].name);
+    free(db->items);
+    memset(db, 0, sizeof(*db));
 }

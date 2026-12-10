@@ -660,6 +660,11 @@ struct conch_engine {
     bool has_joint_aux;
     stateless_joint_t joint_aux;
 
+    bool has_speakerid;
+    stateful_tfl_t speakerid;
+    float spk_last_emb[256];
+    bool has_spk_emb;
+
     bool has_rescore;
     tfl_blob_t ac_blob, lm_blob;
     TfLiteInterpreter* ac_interp;
@@ -724,6 +729,14 @@ conch_engine_t* conch_engine_create(const conch_engine_opts_t* opts) {
         }
     }
 
+    if (opts->use_speakerid) {
+        build_path(p, sizeof(p), root_dir, "voice_match/SODA_speakerid.tflite");
+        if (file_exists(p)) {
+            if (stateful_init(&e->speakerid, p, 0, 1, 0, 1) != 0) goto fail;
+            e->has_speakerid = true;
+        }
+    }
+
     if (opts->use_joint_aux) {
         build_path(p, sizeof(p), e2e_dir, "large-joint_aux.tflite");
         if (file_exists(p) && joint_load(&e->joint_aux, p) == 0) {
@@ -759,6 +772,7 @@ void conch_engine_destroy(conch_engine_t* e) {
     if (!e) return;
     if (e->has_enhancer) stateful_free(&e->enhancer);
     if (e->has_ep) stateful_free(&e->ep);
+    if (e->has_speakerid) stateful_free(&e->speakerid);
     stateful_free(&e->enc1);
     stateful_free(&e->casc);
 
@@ -794,17 +808,27 @@ void conch_engine_reset(conch_engine_t* e) {
         e->ep_last_probs[0] = 0.0f; e->ep_last_probs[1] = 1.0f;
         e->ep_last_probs[2] = 0.0f; e->ep_last_probs[3] = 0.0f;
     }
+    if (e->has_speakerid) {
+        stateful_reset(&e->speakerid);
+        memset(e->spk_last_emb, 0, sizeof(e->spk_last_emb));
+        e->has_spk_emb = false;
+    }
     stateful_reset(&e->enc1);
     stateful_reset(&e->casc);
 }
 
-static int run_vc_pair(conch_engine_t* e, const float* f0, const float* f1, float* out_pair) {
+static int run_vc_pair(conch_engine_t* e, const float* f0, const float* f1,
+                       const float* spk_emb256, float* out_pair) {
     float blk[2 * 1280];
     memset(blk, 0, sizeof(blk));
     memcpy(blk + 0, f0, 512 * sizeof(float));
     memcpy(blk + 512, e->vc_prev_raw, 512 * sizeof(float));
     memcpy(blk + 1280, f1, 512 * sizeof(float));
     memcpy(blk + 1280 + 512, f0, 512 * sizeof(float));
+    if (spk_emb256) {
+        memcpy(blk + 1024, spk_emb256, 256 * sizeof(float));
+        memcpy(blk + 1280 + 1024, spk_emb256, 256 * sizeof(float));
+    }
     memcpy(e->vc_prev_raw, f1, 512 * sizeof(float));
 
     TfLiteTensor* tin = TfLiteInterpreterGetInputTensor(e->enhancer.interp, e->enhancer.in_main);
@@ -826,7 +850,8 @@ static int run_vc_pair(conch_engine_t* e, const float* f0, const float* f1, floa
     return 0;
 }
 
-int conch_engine_enhancer_step(conch_engine_t* e, const float* raw512, int n_frames, float* out_512) {
+int conch_engine_enhancer_step(conch_engine_t* e, const float* raw512, int n_frames,
+                               const float* spk_emb256, float* out_512) {
     if (!e->has_enhancer || n_frames <= 0) return 0;
     int emitted = 0;
     for (int i = 0; i < n_frames; i++) {
@@ -835,7 +860,7 @@ int conch_engine_enhancer_step(conch_engine_t* e, const float* raw512, int n_fra
             memcpy(e->vc_pending, cur, 512 * sizeof(float));
             e->vc_has_pending = true;
         } else {
-            if (run_vc_pair(e, e->vc_pending, cur, out_512 + (size_t)emitted * 512) != 0) return -1;
+            if (run_vc_pair(e, e->vc_pending, cur, spk_emb256, out_512 + (size_t)emitted * 512) != 0) return -1;
             e->vc_has_pending = false;
             emitted += 2;
         }
@@ -843,13 +868,30 @@ int conch_engine_enhancer_step(conch_engine_t* e, const float* raw512, int n_fra
     return emitted;
 }
 
-int conch_engine_enhancer_flush(conch_engine_t* e, float* out_512) {
+int conch_engine_enhancer_flush(conch_engine_t* e, const float* spk_emb256, float* out_512) {
     if (!e->has_enhancer || !e->vc_has_pending) return 0;
     float zeros[512] = {0};
     float tmp[2 * 512];
-    if (run_vc_pair(e, e->vc_pending, zeros, tmp) != 0) return -1;
+    if (run_vc_pair(e, e->vc_pending, zeros, spk_emb256, tmp) != 0) return -1;
     memcpy(out_512, tmp, 512 * sizeof(float));
     e->vc_has_pending = false;
+    return 1;
+}
+
+bool conch_engine_has_speakerid(const conch_engine_t* e) {
+    return e->has_speakerid;
+}
+
+int conch_engine_speaker_step(conch_engine_t* e, const float* raw512, int n_frames, float out_emb256[256]) {
+    if (!e->has_speakerid || n_frames <= 0) {
+        if (out_emb256 && e->has_spk_emb) memcpy(out_emb256, e->spk_last_emb, sizeof(e->spk_last_emb));
+        return e->has_spk_emb ? 1 : 0;
+    }
+    for (int f = 0; f < n_frames; f++) {
+        if (stateful_run_chunk(&e->speakerid, raw512 + (size_t)f * 512, e->spk_last_emb) != 0) return -1;
+        e->has_spk_emb = true;
+    }
+    if (out_emb256) memcpy(out_emb256, e->spk_last_emb, sizeof(e->spk_last_emb));
     return 1;
 }
 
@@ -868,6 +910,21 @@ int conch_engine_ep_step(conch_engine_t* e, const float* norm512, int n_frames, 
     }
     if (out_probs4) memcpy(out_probs4, e->ep_last_probs, 16);
     return 0;
+}
+
+bool conch_engine_has_speakerid(const conch_engine_t* e) { return e->has_speakerid; }
+
+int conch_engine_speaker_step(conch_engine_t* e, const float* raw512, int n_frames, float out_emb256[256]) {
+    if (!e->has_speakerid || n_frames <= 0) {
+        if (out_emb256 && e->has_spk_emb) memcpy(out_emb256, e->spk_last_emb, sizeof(e->spk_last_emb));
+        return e->has_spk_emb ? 1 : 0;
+    }
+    for (int f = 0; f < n_frames; f++) {
+        if (stateful_run_chunk(&e->speakerid, raw512 + (size_t)f * 512, e->spk_last_emb) != 0) return -1;
+        e->has_spk_emb = true;
+    }
+    if (out_emb256) memcpy(out_emb256, e->spk_last_emb, sizeof(e->spk_last_emb));
+    return 1;
 }
 
 int conch_engine_enc1_step(conch_engine_t* e, const float* feat1024, int n_frames, float* out_384) {

@@ -26,6 +26,9 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import inspect_tflite as it
 import inspect_phase2 as ip2
 
+ip2.OPT_SCHEMA["L2_NORMALIZATION"] = [("act", "b", 0)]
+ip2.OPT_SCHEMA["UNPACK"] = [("num", "i", 0), ("axis", "i", 0)]
+
 DT_F32, DT_I32, DT_BOOL, DT_I8, DT_I4 = 0, 1, 2, 3, 4
 DTYPE_STR_TO_ID = {"f32": DT_F32, "i32": DT_I32, "bool": DT_BOOL, "i8": DT_I8, "i4": DT_I4}
 NP_TO_DT = {np.dtype("float32"): DT_F32, np.dtype("int32"): DT_I32, np.dtype("bool"): DT_BOOL, np.dtype("int8"): DT_I8}
@@ -52,6 +55,7 @@ OP_IDS = {
     "SHAPE": 50, "RANGE": 51, "FILL": 52, "FLOOR_DIV": 53,
     "CUMSUM": 54, "TOPK_V2": 55,
     "FUSED_SILU": 56, "FUSED_LAYERNORM": 57, "GATHER_F32": 58,
+    "L2_NORMALIZATION": 59, "UNPACK": 60,
 }
 
 
@@ -571,6 +575,24 @@ def propagate_and_fold(tensors, sg_in, sg_out, ops, input_overrides=None, is_dyn
             os = s0[:-1] + (k,)
             set_t(outs[0], None, os, ts[ins[0]]["type"])
             set_t(outs[1], None, os, "i32")
+        elif name == "L2_NORMALIZATION":
+            val = None
+            if all_const:
+                a = get_c(ins[0]).astype(np.float32)
+                nrm = np.sqrt(np.maximum(np.sum(a * a, axis=-1, keepdims=True), 1e-12))
+                val = apply_act((a / nrm).astype(np.float32), opt.get("act", "NONE"))
+            set_t(outs[0], val, ts[ins[0]]["shape"], "f32")
+            if val is not None: continue
+        elif name == "UNPACK":
+            ax = opt.get("axis", 0)
+            s0 = list(ts[ins[0]]["shape"])
+            if ax < 0: ax += len(s0)
+            os_ = tuple(s0[:ax] + s0[ax + 1:])
+            c0 = get_c(ins[0])
+            for idx_o, oi in enumerate(outs):
+                v = np.take(c0, idx_o, axis=ax).copy() if c0 is not None else None
+                set_t(oi, v, os_, ts[ins[0]]["type"])
+            if c0 is not None: continue
         else:
             raise RuntimeError(f"Unsupported op during shape propagation: {name}")
 
@@ -961,6 +983,11 @@ def write_conch_bin(graphs, out_path):
                 p[0], p[1] = int(opt.get("exclusive", 0)), int(opt.get("reverse", 0))
             elif nm == "FUSED_LAYERNORM":
                 p[0] = struct.unpack("<i", struct.pack("<f", float(opt.get("eps", 1e-6))))[0]
+            elif nm == "L2_NORMALIZATION":
+                p[0] = ACT_MAP.get(opt.get("act", "NONE"), 0)
+            elif nm == "UNPACK":
+                p[0] = opt.get("num", len(op["outs"]))
+                p[1] = opt.get("axis", 0)
 
             op_recs.extend(struct.pack("<HBBH8i", OP_IDS[nm], len(op["ins"]), len(op["outs"]), io_start, *p))
 
@@ -1298,6 +1325,10 @@ def main():
     ep_p = os.path.join(mdir, "acousticmodel/SODA_LARGE_DICTATION_EP_UNIFIED_FRONTEND.endpointer_portable_lstm_model")
     if os.path.exists(ep_p):
         graphs.append(compile_graph("ep", ep_p))
+
+    vm_p = os.path.join(mdir, "voice_match/SODA_speakerid.tflite")
+    if os.path.exists(vm_p):
+        graphs.append(compile_graph("speakerid", vm_p))
 
     out_path = args.output or os.path.join(mdir, "conch_en_us.bin")
     write_conch_bin(graphs, out_path)
