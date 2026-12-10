@@ -913,10 +913,7 @@ class SpeakerTurnDetector:
 
     def reset(self):
         self.enc.reset()
-        self.h1 = np.zeros((4, 128), dtype=np.float32)
-        self.h2 = np.zeros((4, 128), dtype=np.float32)
-        self.tok = 1
-        self.tokens = []
+        self.hyps = {(): (0.0, 1, np.zeros((128,), dtype=np.float32), np.zeros((128,), dtype=np.float32))}
 
     def step(self, raw_512):
         if len(raw_512) == 0:
@@ -926,25 +923,62 @@ class SpeakerTurnDetector:
 
     def flush(self):
         self._decode(self.enc.flush())
-        return "".join(self.tokens).replace("<space>", " ").strip()
+        best_seq = max(self.hyps.items(), key=lambda kv: kv[1][0])[0]
+        return "".join(best_seq).replace("<space>", " ").strip()
 
     def _decode(self, ef_seq):
         for ef in ef_seq:
+            A = dict(self.hyps)
+            B = {}
+            best_b = -1e30
             for _ in range(4):
-                self.dec.set_tensor(self.din[0]["index"], np.full((4,), self.tok, dtype=np.int32))
-                self.dec.set_tensor(self.din[1]["index"], self.h1)
-                self.dec.set_tensor(self.din[2]["index"], self.h2)
-                self.dec.invoke()
-                nh1 = self.dec.get_tensor(self.dout[0]["index"]).copy()
-                nh2 = self.dec.get_tensor(self.dout[2]["index"]).copy()
-                self.jnt.set_tensor(self.j_enc["index"], ef[None, None, :])
-                self.jnt.set_tensor(self.j_dec["index"], nh2[:, None, :])
-                self.jnt.invoke()
-                top = int(np.argmax(self.jnt.get_tensor(self.jout[0]["index"])[0]))
-                if top == 0:
+                if not A:
                     break
-                self.tokens.append(self.syms.get(top, f"<{top}>"))
-                self.tok, self.h1, self.h2 = top, nh1, nh2
+                items = sorted(A.items(), key=lambda kv: -kv[1][0])[:4]
+                nA = len(items)
+                toks = np.zeros((4,), dtype=np.int32)
+                h1 = np.zeros((4, 128), dtype=np.float32)
+                h2 = np.zeros((4, 128), dtype=np.float32)
+                for i, (_, (_, tk, c, h)) in enumerate(items):
+                    toks[i], h1[i], h2[i] = tk, c, h
+
+                self.dec.set_tensor(self.din[0]["index"], toks)
+                self.dec.set_tensor(self.din[1]["index"], h1)
+                self.dec.set_tensor(self.din[2]["index"], h2)
+                self.dec.invoke()
+                nc = self.dec.get_tensor(self.dout[1]["index"]).copy()
+                nh = self.dec.get_tensor(self.dout[2]["index"]).copy()
+
+                self.jnt.set_tensor(self.j_enc["index"], ef[None, None, :])
+                self.jnt.set_tensor(self.j_dec["index"], nh[:, None, :])
+                self.jnt.invoke()
+                logits = self.jnt.get_tensor(self.jout[0]["index"])
+
+                best_a = items[0][1][0]
+                cutoff = max(best_a, best_b) - 5.0
+                next_A = {}
+                for i, (seq, (sc, tk, c, h)) in enumerate(items):
+                    if sc < cutoff:
+                        break
+                    lg = logits[i] - np.max(logits[i])
+                    lp = lg - np.log(np.sum(np.exp(lg)))
+                    bsc = sc + float(lp[0])
+                    if bsc > best_b:
+                        best_b = bsc
+                    if seq not in B or bsc > B[seq][0]:
+                        B[seq] = (bsc, tk, c, h)
+                    nb_cut = max(best_a, best_b) - 5.0
+                    for k in np.argpartition(lp[1:], -4)[-4:] + 1:
+                        k = int(k)
+                        nsc = sc + float(lp[k])
+                        if nsc < nb_cut:
+                            continue
+                        nseq = seq + (self.syms.get(k, f"<{k}>"),)
+                        if nseq not in next_A or nsc > next_A[nseq][0]:
+                            next_A[nseq] = (nsc, k, nc[i].copy(), nh[i].copy())
+                A = next_A
+            if B:
+                self.hyps = dict(sorted(B.items(), key=lambda kv: -kv[1][0])[:4])
 
 
 class UnifiedEndpointer:

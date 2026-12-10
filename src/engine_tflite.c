@@ -567,6 +567,15 @@ static int cmp_mm_word(const void* a, const void* b) {
     return strcmp(((const tfl_mm_word_t*)a)->word, ((const tfl_mm_word_t*)b)->word);
 }
 
+typedef struct {
+    float score;
+    int32_t tok;
+    float c[128];
+    float h[128];
+    int len;
+    char seq[4096];
+} scd_hyp_t;
+
 struct conch_engine {
     bool has_enhancer;
     stateful_tfl_t enhancer;
@@ -605,10 +614,9 @@ struct conch_engine {
     float scd_mean[512], scd_inv_std[512];
     char* scd_syms[80];
     int scd_n_syms;
-    float scd_h1[4 * 128], scd_h2[4 * 128];
-    int32_t scd_tok;
-    char scd_buf[8192];
-    int scd_len;
+    scd_hyp_t scd_hyps[4];
+    int scd_n_hyps;
+    scd_hyp_t* scd_work; /* 24 entries: A[4], next_A[4], B[16] */
 
     bool has_mm;
     tfl_blob_t mm_ac_blob, mm_comb_blob;
@@ -850,7 +858,8 @@ conch_engine_t* conch_engine_create(const conch_engine_opts_t* opts) {
                 }
                 fclose(sf);
             }
-            e->has_scd = (e->scd_dec && e->scd_jnt && e->scd_n_syms > 0);
+            e->scd_work = (scd_hyp_t*)calloc(24, sizeof(scd_hyp_t));
+            e->has_scd = (e->scd_dec && e->scd_jnt && e->scd_n_syms > 0 && e->scd_work != NULL);
         }
     }
     if (opts->use_magic_mic) {
@@ -911,6 +920,7 @@ void conch_engine_destroy(conch_engine_t* e) {
     if (e->scd_jnt) TfLiteInterpreterDelete(e->scd_jnt);
     tfl_blob_free(&e->scd_jnt_blob);
     for (int i = 0; i < 80; i++) free(e->scd_syms[i]);
+    if (e->has_scd) free(e->scd_work);
     if (e->mm_ac) TfLiteInterpreterDelete(e->mm_ac);
     tfl_blob_free(&e->mm_ac_blob);
     if (e->mm_comb) TfLiteInterpreterDelete(e->mm_comb);
@@ -968,9 +978,9 @@ void conch_engine_reset(conch_engine_t* e) {
     }
     if (e->has_scd) {
         stateful_reset(&e->scd_enc);
-        memset(e->scd_h1, 0, sizeof(e->scd_h1));
-        memset(e->scd_h2, 0, sizeof(e->scd_h2));
-        e->scd_tok = 1; e->scd_len = 0; e->scd_buf[0] = '\0';
+        memset(e->scd_hyps, 0, sizeof(e->scd_hyps));
+        e->scd_hyps[0].tok = 1;
+        e->scd_n_hyps = 1;
     }
     if (e->has_mm) {
         if (e->mm_ac) {
@@ -1117,34 +1127,109 @@ int conch_engine_diar_step(conch_engine_t* e, const float* raw512, int n_frames,
 }
 
 bool conch_engine_has_scd(const conch_engine_t* e) { return e->has_scd; }
+static int cmp_scd_desc(const void* a, const void* b) {
+    float sa = ((const scd_hyp_t*)a)->score, sb = ((const scd_hyp_t*)b)->score;
+    return (sb > sa) - (sb < sa);
+}
+
+static void scd_upsert(scd_hyp_t* arr, int* cnt, int cap, const scd_hyp_t* item) {
+    for (int i = 0; i < *cnt; i++) {
+        if (arr[i].len == item->len && memcmp(arr[i].seq, item->seq, (size_t)item->len) == 0) {
+            if (item->score > arr[i].score) arr[i] = *item;
+            return;
+        }
+    }
+    if (*cnt < cap) { arr[(*cnt)++] = *item; return; }
+    int min_i = 0;
+    for (int i = 1; i < cap; i++) if (arr[i].score < arr[min_i].score) min_i = i;
+    if (item->score > arr[min_i].score) arr[min_i] = *item;
+}
+
 static int tfl_scd_decode(conch_engine_t* e, const float* ef_seq, int n_frames) {
     int j_enc = 0, j_dec = 1;
     const TfLiteTensor* jt0 = TfLiteInterpreterGetInputTensor(e->scd_jnt, 0);
     if (TfLiteTensorDim(jt0, TfLiteTensorNumDims(jt0) - 1) != 256) { j_enc = 1; j_dec = 0; }
+
+    scd_hyp_t* A = e->scd_work;
+    scd_hyp_t* next_A = e->scd_work + 4;
+    scd_hyp_t* B = e->scd_work + 8;
+
     for (int f = 0; f < n_frames; f++) {
         const float* ef = ef_seq + (size_t)f * 256;
-        for (int s = 0; s < 4; s++) {
-            int32_t tok[4] = { e->scd_tok, e->scd_tok, e->scd_tok, e->scd_tok };
+        int nA = e->scd_n_hyps;
+        memcpy(A, e->scd_hyps, (size_t)nA * sizeof(scd_hyp_t));
+        int nB = 0;
+        float best_b = -1e30f;
+
+        for (int s = 0; s < 4 && nA > 0; s++) {
+            qsort(A, (size_t)nA, sizeof(scd_hyp_t), cmp_scd_desc);
+            int32_t tok[4] = {0};
+            float c_in[4 * 128] = {0}, h_in[4 * 128] = {0};
+            for (int i = 0; i < nA; i++) {
+                tok[i] = A[i].tok;
+                memcpy(c_in + i * 128, A[i].c, 128 * sizeof(float));
+                memcpy(h_in + i * 128, A[i].h, 128 * sizeof(float));
+            }
             memcpy(TfLiteTensorData(TfLiteInterpreterGetInputTensor(e->scd_dec, 0)), tok, sizeof(tok));
-            memcpy(TfLiteTensorData(TfLiteInterpreterGetInputTensor(e->scd_dec, 1)), e->scd_h1, sizeof(e->scd_h1));
-            memcpy(TfLiteTensorData(TfLiteInterpreterGetInputTensor(e->scd_dec, 2)), e->scd_h2, sizeof(e->scd_h2));
+            memcpy(TfLiteTensorData(TfLiteInterpreterGetInputTensor(e->scd_dec, 1)), c_in, sizeof(c_in));
+            memcpy(TfLiteTensorData(TfLiteInterpreterGetInputTensor(e->scd_dec, 2)), h_in, sizeof(h_in));
             if (TfLiteInterpreterInvoke(e->scd_dec) != kTfLiteOk) return -1;
-            const float* nh1 = (const float*)TfLiteTensorData(TfLiteInterpreterGetOutputTensor(e->scd_dec, 0));
-            const float* nh2 = (const float*)TfLiteTensorData(TfLiteInterpreterGetOutputTensor(e->scd_dec, 2));
+
+            const float* nc = (const float*)TfLiteTensorData(TfLiteInterpreterGetOutputTensor(e->scd_dec, 1));
+            const float* nh = (const float*)TfLiteTensorData(TfLiteInterpreterGetOutputTensor(e->scd_dec, 2));
             memcpy(TfLiteTensorData(TfLiteInterpreterGetInputTensor(e->scd_jnt, j_enc)), ef, 256 * sizeof(float));
-            memcpy(TfLiteTensorData(TfLiteInterpreterGetInputTensor(e->scd_jnt, j_dec)), nh2, 4 * 128 * sizeof(float));
+            memcpy(TfLiteTensorData(TfLiteInterpreterGetInputTensor(e->scd_jnt, j_dec)), nh, 4 * 128 * sizeof(float));
             if (TfLiteInterpreterInvoke(e->scd_jnt) != kTfLiteOk) return -1;
-            const float* lg = (const float*)TfLiteTensorData(TfLiteInterpreterGetOutputTensor(e->scd_jnt, 0));
-            int top = 0; for (int k = 1; k < e->scd_n_syms; k++) if (lg[k] > lg[top]) top = k;
-            if (top == 0) break;
-            const char* pc = e->scd_syms[top]; if (strcmp(pc, "<space>") == 0) pc = " ";
-            size_t pl = strlen(pc);
-            if ((size_t)e->scd_len + pl + 1 < sizeof(e->scd_buf)) { memcpy(e->scd_buf + e->scd_len, pc, pl); e->scd_len += (int)pl; e->scd_buf[e->scd_len] = '\0'; }
-            e->scd_tok = top; memcpy(e->scd_h1, nh1, sizeof(e->scd_h1)); memcpy(e->scd_h2, nh2, sizeof(e->scd_h2));
+
+            const float* all_logits = (const float*)TfLiteTensorData(TfLiteInterpreterGetOutputTensor(e->scd_jnt, 0));
+            float best_a = A[0].score, cutoff = fmaxf(best_a, best_b) - 5.0f;
+            int nNextA = 0;
+
+            for (int i = 0; i < nA; i++) {
+                if (A[i].score < cutoff) break;
+                const float* row = all_logits + i * 75;
+                float mx = row[0];
+                for (int k = 1; k < e->scd_n_syms; k++) if (row[k] > mx) mx = row[k];
+                float se = 0.0f;
+                for (int k = 0; k < e->scd_n_syms; k++) se += expf(row[k] - mx);
+                float lse = mx + logf(se);
+
+                float bsc = A[i].score + (row[0] - lse);
+                if (bsc > best_b) best_b = bsc;
+                scd_hyp_t bh = A[i]; bh.score = bsc;
+                scd_upsert(B, &nB, 16, &bh);
+
+                float nb_cut = fmaxf(best_a, best_b) - 5.0f;
+                for (int k = 1; k < e->scd_n_syms; k++) {
+                    float nsc = A[i].score + (row[k] - lse);
+                    if (nsc < nb_cut) continue;
+                    const char* pc = e->scd_syms[k];
+                    if (strcmp(pc, "<space>") == 0) pc = " ";
+                    size_t pl = strlen(pc);
+                    scd_hyp_t nhyp = A[i];
+                    nhyp.score = nsc; nhyp.tok = k;
+                    memcpy(nhyp.c, nc + i * 128, 128 * sizeof(float));
+                    memcpy(nhyp.h, nh + i * 128, 128 * sizeof(float));
+                    if ((size_t)nhyp.len + pl + 1 < sizeof(nhyp.seq)) {
+                        memcpy(nhyp.seq + nhyp.len, pc, pl);
+                        nhyp.len += (int)pl; nhyp.seq[nhyp.len] = '\0';
+                    }
+                    scd_upsert(next_A, &nNextA, 4, &nhyp);
+                }
+            }
+            nA = nNextA;
+            if (nA > 0) memcpy(A, next_A, (size_t)nA * sizeof(scd_hyp_t));
+        }
+        if (nB > 0) {
+            qsort(B, (size_t)nB, sizeof(scd_hyp_t), cmp_scd_desc);
+            int keep = nB > 4 ? 4 : nB;
+            memcpy(e->scd_hyps, B, (size_t)keep * sizeof(scd_hyp_t));
+            e->scd_n_hyps = keep;
         }
     }
     return 0;
 }
+
 int conch_engine_scd_step(conch_engine_t* e, const float* raw512, int n_frames) {
     if (!e->has_scd || n_frames <= 0) return 0;
     float* norm = (float*)malloc((size_t)n_frames * 512 * sizeof(float));
@@ -1155,16 +1240,18 @@ int conch_engine_scd_step(conch_engine_t* e, const float* raw512, int n_frames) 
     int rc = (n_ef < 0) ? -1 : tfl_scd_decode(e, ef, n_ef);
     free(norm); free(ef); return rc;
 }
+
 int conch_engine_scd_flush(conch_engine_t* e, char* out_text, int cap) {
     if (!e->has_scd) { if (out_text && cap > 0) out_text[0] = '\0'; return 0; }
     float ef[8 * 256]; int n_ef = stateful_flush(&e->scd_enc, ef);
     if (n_ef < 0 || (n_ef > 0 && tfl_scd_decode(e, ef, n_ef) != 0)) return -1;
     if (out_text && cap > 0) {
-        int s = 0, end = e->scd_len;
-        while (s < end && e->scd_buf[s] == ' ') s++;
-        while (end > s && e->scd_buf[end - 1] == ' ') end--;
+        const char* src = e->scd_hyps[0].seq;
+        int s = 0, end = e->scd_hyps[0].len;
+        while (s < end && src[s] == ' ') s++;
+        while (end > s && src[end - 1] == ' ') end--;
         int ln = end - s; if (ln >= cap) ln = cap - 1;
-        memcpy(out_text, e->scd_buf + s, (size_t)ln); out_text[ln] = '\0';
+        memcpy(out_text, src + s, (size_t)ln); out_text[ln] = '\0';
     }
     return 0;
 }
