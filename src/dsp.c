@@ -349,3 +349,98 @@ int conch_dsp_flush_1024(conch_dsp_t* d, float* out_feat1024) {
     d->has_norm_prev = false;
     return 1;
 }
+
+int conch_mm_dsp_init(conch_mm_dsp_t* md, const conch_dsp_t* base_dsp,
+                      const float mean[CONCH_MM_MELS], const float inv_std[CONCH_MM_MELS]) {
+    memset(md, 0, sizeof(*md));
+    md->base_dsp = base_dsp;
+    memcpy(md->mean, mean, sizeof(md->mean));
+    memcpy(md->inv_std, inv_std, sizeof(md->inv_std));
+    for (int n = 0; n < CONCH_MM_FRAME_LEN; n++) {
+        md->win[n] = (float)(0.5 - 0.5 * cos(2.0 * M_PI * (double)n / (double)CONCH_MM_FRAME_LEN));
+    }
+
+    float mel_lo = hz2mel(125.0f), mel_hi = hz2mel(7500.0f);
+    float hz_pts[CONCH_MM_MELS + 2];
+    for (int i = 0; i < CONCH_MM_MELS + 2; i++) {
+        hz_pts[i] = mel2hz(mel_lo + (mel_hi - mel_lo) * ((float)i / (float)(CONCH_MM_MELS + 1)));
+    }
+    uint16_t w_cursor = 0;
+    for (int m = 0; m < CONCH_MM_MELS; m++) {
+        float f_l = hz_pts[m], f_c = hz_pts[m + 1], f_r = hz_pts[m + 2];
+        float d1 = fmaxf(f_c - f_l, 1e-12f), d2 = fmaxf(f_r - f_c, 1e-12f);
+        uint16_t s_bin = CONCH_DSP_NFFT_BINS, e_bin = 0;
+        float row[CONCH_DSP_NFFT_BINS];
+        for (int b = 0; b < CONCH_DSP_NFFT_BINS; b++) {
+            float freq = (float)b * (16000.0f / (float)CONCH_DSP_FRAME_LEN);
+            float w = fmaxf(0.0f, fminf((freq - f_l) / d1, (f_r - freq) / d2));
+            row[b] = w;
+            if (w > 0.0f) {
+                if ((uint16_t)b < s_bin) s_bin = (uint16_t)b;
+                e_bin = (uint16_t)(b + 1);
+            }
+        }
+        if (s_bin >= e_bin) {
+            md->mel_start[m] = 0; md->mel_len[m] = 0; md->mel_off[m] = w_cursor;
+        } else {
+            uint16_t cnt = (uint16_t)(e_bin - s_bin);
+            if ((size_t)w_cursor + cnt > sizeof(md->mel_w) / sizeof(md->mel_w[0])) return -1;
+            md->mel_start[m] = s_bin; md->mel_len[m] = cnt; md->mel_off[m] = w_cursor;
+            memcpy(&md->mel_w[w_cursor], &row[s_bin], cnt * sizeof(float));
+            w_cursor += cnt;
+        }
+    }
+    conch_mm_dsp_reset(md);
+    return 0;
+}
+
+void conch_mm_dsp_reset(conch_mm_dsp_t* md) {
+    md->has_prev = false;
+    md->prev_sample = 0.0f;
+    md->pcm_len = 0;
+}
+
+int conch_mm_dsp_process(conch_mm_dsp_t* md, const float* pcm, int n_samples,
+                         float* out_mel40, int max_frames) {
+    int total = 0, offset = 0;
+    while (offset < n_samples) {
+        int space = CONCH_DSP_PCM_CAP - md->pcm_len;
+        int take = n_samples - offset;
+        if (take > space) take = space;
+        if (take <= 0) break;
+
+        for (int i = 0; i < take; i++) {
+            float cur = pcm[offset + i];
+            md->pcm_buf[md->pcm_len + i] = md->has_prev ? (cur - 0.97f * md->prev_sample) : cur;
+            md->prev_sample = cur;
+            md->has_prev = true;
+        }
+        md->pcm_len += take;
+        offset += take;
+
+        int pos = 0;
+        while (pos + CONCH_MM_FRAME_LEN <= md->pcm_len && total < max_frames) {
+            float windowed[CONCH_DSP_FRAME_LEN];
+            memset(windowed, 0, sizeof(windowed));
+            for (int i = 0; i < CONCH_MM_FRAME_LEN; i++) windowed[i] = md->pcm_buf[pos + i] * md->win[i];
+            float mag[CONCH_DSP_NFFT_BINS];
+            rfft_512_mag(md->base_dsp, windowed, mag);
+            float* dst = out_mel40 + (size_t)total * CONCH_MM_MELS;
+            for (int m = 0; m < CONCH_MM_MELS; m++) {
+                int s = md->mel_start[m], n = md->mel_len[m];
+                const float* w = &md->mel_w[md->mel_off[m]];
+                float acc = 0.0f;
+                for (int j = 0; j < n; j++) acc += mag[s + j] * w[j];
+                dst[m] = (logf(acc + 1.0f) - md->mean[m]) * md->inv_std[m];
+            }
+            total++;
+            pos += CONCH_MM_FRAME_STEP;
+        }
+        if (pos > 0) {
+            int rem = md->pcm_len - pos;
+            if (rem > 0) memmove(md->pcm_buf, md->pcm_buf + pos, (size_t)rem * sizeof(float));
+            md->pcm_len = rem;
+        }
+    }
+    return total;
+}

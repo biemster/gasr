@@ -26,14 +26,31 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import inspect_tflite as it
 import inspect_phase2 as ip2
 
-ip2.OPT_SCHEMA["L2_NORMALIZATION"] = [("act", "b", 0)]
-ip2.OPT_SCHEMA["UNPACK"] = [("num", "i", 0), ("axis", "i", 0)]
+ip2.OPT_SCHEMA.update({
+    "L2_NORMALIZATION": [("act", "b", 0)],
+    "UNPACK": [("num", "i", 0), ("axis", "i", 0)],
+    "REVERSE_SEQUENCE": [("seq_dim", "i", 0), ("batch_dim", "i", 0)],
+    "UNIDIRECTIONAL_SEQUENCE_LSTM": [
+        ("act", "b", 0), ("cell_clip", "f", 0.0), ("proj_clip", "f", 0.0),
+        ("time_major", "B", 0), ("asym_q", "B", 0), ("diag_retain", "B", 0),
+    ],
+})
 
-DT_F32, DT_I32, DT_BOOL, DT_I8, DT_I4 = 0, 1, 2, 3, 4
-DTYPE_STR_TO_ID = {"f32": DT_F32, "i32": DT_I32, "bool": DT_BOOL, "i8": DT_I8, "i4": DT_I4}
-NP_TO_DT = {np.dtype("float32"): DT_F32, np.dtype("int32"): DT_I32, np.dtype("bool"): DT_BOOL, np.dtype("int8"): DT_I8}
-DT_TO_NP = {DT_F32: np.float32, DT_I32: np.int32, DT_BOOL: np.bool_, DT_I8: np.int8}
-DT_BYTES = {DT_F32: 4, DT_I32: 4, DT_BOOL: 1, DT_I8: 1, DT_I4: 1}
+MAX_DIMS = 6
+DT_F32, DT_I32, DT_BOOL, DT_I8, DT_I4, DT_I64, DT_U8 = 0, 1, 2, 3, 4, 5, 6
+DTYPE_STR_TO_ID = {
+    "f32": DT_F32, "i32": DT_I32, "bool": DT_BOOL, "i8": DT_I8,
+    "i4": DT_I4, "i64": DT_I64, "u8": DT_U8,
+}
+NP_TO_DT = {
+    np.dtype("float32"): DT_F32, np.dtype("int32"): DT_I32, np.dtype("bool"): DT_BOOL,
+    np.dtype("int8"): DT_I8, np.dtype("int64"): DT_I64, np.dtype("uint8"): DT_U8,
+}
+DT_TO_NP = {
+    DT_F32: np.float32, DT_I32: np.int32, DT_BOOL: np.bool_,
+    DT_I8: np.int8, DT_I64: np.int64, DT_U8: np.uint8,
+}
+DT_BYTES = {DT_F32: 4, DT_I32: 4, DT_BOOL: 1, DT_I8: 1, DT_I4: 1, DT_I64: 8, DT_U8: 1}
 ACT_MAP = {"NONE": 0, "RELU": 1, "RELU_N1_TO_1": 2, "RELU6": 3, "TANH": 4}
 PAD_MAP = {"SAME": 0, "VALID": 1}
 NO_TID = 0xFFFF
@@ -56,6 +73,9 @@ OP_IDS = {
     "CUMSUM": 54, "TOPK_V2": 55,
     "FUSED_SILU": 56, "FUSED_LAYERNORM": 57, "GATHER_F32": 58,
     "L2_NORMALIZATION": 59, "UNPACK": 60,
+    "BROADCAST_TO": 61, "SQUARE": 62, "SQRT": 63, "MINIMUM": 64,
+    "EQUAL": 65, "REVERSE_SEQUENCE": 66, "SELECT": 67,
+    "UNIDIRECTIONAL_SEQUENCE_LSTM": 68, "DEQUANTIZE": 69,
 }
 
 
@@ -163,7 +183,6 @@ def pair_states(tensors, sg_in, sg_out, ops):
     if len(st_in) != len(st_out) or not st_in:
         return []
 
-    # 1. Explicit .XX suffix match
     pairs = []
     dot_ok = True
     for ii in st_in:
@@ -183,33 +202,48 @@ def pair_states(tensors, sg_in, sg_out, ops):
     if dot_ok:
         return pairs
 
-    # 2. DAG BFS reachability
     consumers = {}
     for op in ops:
         for t in op["ins"]:
             if t >= 0:
                 consumers.setdefault(t, []).append(op)
     out_set = set(st_out)
+
+    def layer_tag(nm):
+        m = re.search(r"(conf_\d+)", nm)
+        return m.group(1) if m else None
+
     cands = {}
     for ii in st_in:
         vis = {ii}
         q = deque([(ii, 0)])
-        found = []
+        found = {}  # out_tid -> min_depth
+        in_tag = None
         while q:
             tid, d = q.popleft()
-            if d >= 12:
+            if d >= 16:
                 continue
             for op in consumers.get(tid, []):
                 for o in op["outs"]:
                     if o in vis:
                         continue
                     vis.add(o)
+                    if in_tag is None and d < 5:
+                        lt = layer_tag(tensors[o]["name"])
+                        if lt:
+                            in_tag = lt
                     if o in out_set:
                         if tensors[o]["type"] == tensors[ii]["type"] and tensors[o]["shape"] == tensors[ii]["shape"]:
-                            found.append(o)
+                            if o not in found or (d + 1) < found[o]:
+                                found[o] = d + 1
                     else:
                         q.append((o, d + 1))
-        cands[ii] = found
+
+        if in_tag:
+            same_l = {o: dep for o, dep in found.items() if layer_tag(tensors[o]["name"]) == in_tag}
+            if same_l:
+                found = same_l
+        cands[ii] = sorted(found.keys(), key=lambda o: (found[o], o))
 
     used = set()
     assigned = {}
@@ -269,7 +303,6 @@ def apply_act(arr, act):
 
 
 def propagate_and_fold(tensors, sg_in, sg_out, ops, input_overrides=None, is_dynamic=False):
-    # Clone tensor metadata cleanly
     ts = [{
         "shape": tuple(t["shape"]), "type": t["type"], "name": t["name"],
         "scales": t["scales"].copy(), "qdim": t["qdim"], "is_var": t["is_var"],
@@ -281,10 +314,7 @@ def propagate_and_fold(tensors, sg_in, sg_out, ops, input_overrides=None, is_dyn
             ts[sg_in[idx]]["shape"] = tuple(shp)
 
     if is_dynamic:
-        new_ops = []
-        for op in ops:
-            new_ops.append(dict(op))
-        return ts, new_ops
+        return ts, [dict(op) for op in ops]
 
     new_ops = []
     for op in ops:
@@ -302,73 +332,79 @@ def propagate_and_fold(tensors, sg_in, sg_out, ops, input_overrides=None, is_dyn
             ts[tid]["shape"] = tuple(int(x) for x in shp)
             ts[tid]["const"] = val
 
-        # 1. SHAPE depends ONLY on shape, never runtime values!
         if name == "SHAPE":
             val = np.array(ts[ins[0]]["shape"], dtype=np.int32)
             set_t(outs[0], val, val.shape, "i32")
             continue
 
-        # 2. Pure constant fold if all valid inputs are compile-time constants
         all_const = all(tid < 0 or get_c(tid) is not None for tid in ins)
 
         if name == "ADD":
-            s0, s1 = ts[ins[0]]["shape"], ts[ins[1]]["shape"]
-            os = np.broadcast_shapes(s0, s1)
+            os_ = np.broadcast_shapes(ts[ins[0]]["shape"], ts[ins[1]]["shape"])
             val = apply_act(get_c(ins[0]) + get_c(ins[1]), opt.get("act", "NONE")) if all_const else None
-            set_t(outs[0], val, os, ts[ins[0]]["type"])
+            set_t(outs[0], val, os_, ts[ins[0]]["type"])
             if val is not None: continue
         elif name == "SUB":
-            s0, s1 = ts[ins[0]]["shape"], ts[ins[1]]["shape"]
-            os = np.broadcast_shapes(s0, s1)
+            os_ = np.broadcast_shapes(ts[ins[0]]["shape"], ts[ins[1]]["shape"])
             val = apply_act(get_c(ins[0]) - get_c(ins[1]), opt.get("act", "NONE")) if all_const else None
-            set_t(outs[0], val, os, ts[ins[0]]["type"])
+            set_t(outs[0], val, os_, ts[ins[0]]["type"])
             if val is not None: continue
         elif name == "MUL":
-            s0, s1 = ts[ins[0]]["shape"], ts[ins[1]]["shape"]
-            os = np.broadcast_shapes(s0, s1)
+            os_ = np.broadcast_shapes(ts[ins[0]]["shape"], ts[ins[1]]["shape"])
             val = (get_c(ins[0]) * get_c(ins[1])) if all_const else None
-            set_t(outs[0], val, os, ts[ins[0]]["type"])
+            set_t(outs[0], val, os_, ts[ins[0]]["type"])
             if val is not None: continue
         elif name == "DIV":
-            s0, s1 = ts[ins[0]]["shape"], ts[ins[1]]["shape"]
-            os = np.broadcast_shapes(s0, s1)
+            os_ = np.broadcast_shapes(ts[ins[0]]["shape"], ts[ins[1]]["shape"])
             val = (get_c(ins[0]) / get_c(ins[1])) if all_const else None
-            set_t(outs[0], val, os, ts[ins[0]]["type"])
+            set_t(outs[0], val, os_, ts[ins[0]]["type"])
             if val is not None: continue
         elif name == "FLOOR_DIV":
-            os = np.broadcast_shapes(ts[ins[0]]["shape"], ts[ins[1]]["shape"])
+            os_ = np.broadcast_shapes(ts[ins[0]]["shape"], ts[ins[1]]["shape"])
             val = (get_c(ins[0]) // get_c(ins[1])) if all_const else None
-            set_t(outs[0], val, os, ts[ins[0]]["type"])
+            set_t(outs[0], val, os_, ts[ins[0]]["type"])
             if val is not None: continue
-        elif name in ("MAXIMUM", "SQUARED_DIFFERENCE"):
-            os = np.broadcast_shapes(ts[ins[0]]["shape"], ts[ins[1]]["shape"])
+        elif name in ("MAXIMUM", "MINIMUM", "SQUARED_DIFFERENCE"):
+            os_ = np.broadcast_shapes(ts[ins[0]]["shape"], ts[ins[1]]["shape"])
             if all_const:
-                val = np.maximum(get_c(ins[0]), get_c(ins[1])) if name == "MAXIMUM" else (get_c(ins[0]) - get_c(ins[1])) ** 2
+                a, b = get_c(ins[0]), get_c(ins[1])
+                val = np.maximum(a, b) if name == "MAXIMUM" else (np.minimum(a, b) if name == "MINIMUM" else (a - b) ** 2)
             else:
                 val = None
-            set_t(outs[0], val, os, ts[ins[0]]["type"])
+            set_t(outs[0], val, os_, ts[ins[0]]["type"])
             if val is not None: continue
-        elif name in ("LESS", "LESS_EQUAL", "GREATER_EQUAL", "LOGICAL_AND", "LOGICAL_OR"):
-            os = np.broadcast_shapes(ts[ins[0]]["shape"], ts[ins[1]]["shape"])
+        elif name in ("LESS", "LESS_EQUAL", "GREATER_EQUAL", "EQUAL", "LOGICAL_AND", "LOGICAL_OR"):
+            os_ = np.broadcast_shapes(ts[ins[0]]["shape"], ts[ins[1]]["shape"])
             if all_const:
                 a, b = get_c(ins[0]), get_c(ins[1])
                 fn = {"LESS": np.less, "LESS_EQUAL": np.less_equal, "GREATER_EQUAL": np.greater_equal,
-                      "LOGICAL_AND": np.logical_and, "LOGICAL_OR": np.logical_or}[name]
+                      "EQUAL": np.equal, "LOGICAL_AND": np.logical_and, "LOGICAL_OR": np.logical_or}[name]
                 val = fn(a, b).astype(np.bool_)
             else:
                 val = None
-            set_t(outs[0], val, os, "bool")
+            set_t(outs[0], val, os_, "bool")
             if val is not None: continue
         elif name == "LOGICAL_NOT":
             val = np.logical_not(get_c(ins[0])).astype(np.bool_) if all_const else None
             set_t(outs[0], val, ts[ins[0]]["shape"], "bool")
             if val is not None: continue
         elif name == "SELECT_V2":
-            os = np.broadcast_shapes(ts[ins[0]]["shape"], ts[ins[1]]["shape"], ts[ins[2]]["shape"])
+            os_ = np.broadcast_shapes(ts[ins[0]]["shape"], ts[ins[1]]["shape"], ts[ins[2]]["shape"])
             val = np.where(get_c(ins[0]), get_c(ins[1]), get_c(ins[2])) if all_const else None
-            set_t(outs[0], val, os, ts[ins[1]]["type"])
+            set_t(outs[0], val, os_, ts[ins[1]]["type"])
             if val is not None: continue
-        elif name in ("LOGISTIC", "TANH", "EXP", "LOG", "NEG", "RSQRT", "SIN", "COS", "SOFTMAX", "LOG_SOFTMAX"):
+        elif name == "SELECT":
+            s0, s1 = ts[ins[0]]["shape"], ts[ins[1]]["shape"]
+            if len(s0) == 1 and len(s1) > 1 and s0[0] == s1[0]:
+                os_ = s1
+                val = np.where(get_c(ins[0]).reshape((s0[0],) + (1,) * (len(s1) - 1)),
+                               get_c(ins[1]), get_c(ins[2])) if all_const else None
+            else:
+                os_ = np.broadcast_shapes(s0, s1, ts[ins[2]]["shape"])
+                val = np.where(get_c(ins[0]), get_c(ins[1]), get_c(ins[2])) if all_const else None
+            set_t(outs[0], val, os_, ts[ins[1]]["type"])
+            if val is not None: continue
+        elif name in ("LOGISTIC", "TANH", "EXP", "LOG", "NEG", "RSQRT", "SQRT", "SQUARE", "SIN", "COS", "SOFTMAX", "LOG_SOFTMAX"):
             val = None
             if all_const:
                 a = get_c(ins[0])
@@ -378,12 +414,22 @@ def propagate_and_fold(tensors, sg_in, sg_out, ops, input_overrides=None, is_dyn
                 elif name == "LOG": val = np.log(a).astype(np.float32)
                 elif name == "NEG": val = (-a)
                 elif name == "RSQRT": val = (1.0 / np.sqrt(a)).astype(np.float32)
+                elif name == "SQRT": val = np.sqrt(a).astype(np.float32)
+                elif name == "SQUARE": val = (a * a).astype(np.float32)
                 elif name == "SIN": val = np.sin(a).astype(np.float32)
                 elif name == "COS": val = np.cos(a).astype(np.float32)
             set_t(outs[0], val, ts[ins[0]]["shape"], ts[ins[0]]["type"])
             if val is not None: continue
+        elif name == "L2_NORMALIZATION":
+            val = None
+            if all_const:
+                a = get_c(ins[0]).astype(np.float32)
+                nrm = np.sqrt(np.maximum(np.sum(a * a, axis=-1, keepdims=True), 1e-12))
+                val = apply_act((a / nrm).astype(np.float32), opt.get("act", "NONE"))
+            set_t(outs[0], val, ts[ins[0]]["shape"], "f32")
+            if val is not None: continue
         elif name == "CAST":
-            out_tp = opt.get("out_t", ts[outs[0]]["type"])
+            out_tp = ts[outs[0]]["type"]
             val = get_c(ins[0]).astype(DT_TO_NP[DTYPE_STR_TO_ID[out_tp]]) if all_const else None
             set_t(outs[0], val, ts[ins[0]]["shape"], out_tp)
             if val is not None: continue
@@ -391,9 +437,46 @@ def propagate_and_fold(tensors, sg_in, sg_out, ops, input_overrides=None, is_dyn
             axis = opt.get("axis", 0)
             s0 = list(ts[ins[0]]["shape"])
             if axis < 0: axis += len(s0) + 1
-            os = tuple(s0[:axis] + [len(ins)] + s0[axis:])
+            os_ = tuple(s0[:axis] + [len(ins)] + s0[axis:])
             val = np.stack([get_c(i) for i in ins], axis=axis) if all_const else None
-            set_t(outs[0], val, os, ts[ins[0]]["type"])
+            set_t(outs[0], val, os_, ts[ins[0]]["type"])
+            if val is not None: continue
+        elif name == "UNPACK":
+            ax = opt.get("axis", 0)
+            s0 = list(ts[ins[0]]["shape"])
+            if ax < 0: ax += len(s0)
+            os_ = tuple(s0[:ax] + s0[ax + 1:])
+            c0 = get_c(ins[0])
+            for idx_o, oi in enumerate(outs):
+                v = np.take(c0, idx_o, axis=ax).copy() if c0 is not None else None
+                set_t(oi, v, os_, ts[ins[0]]["type"])
+            if c0 is not None: continue
+        elif name == "BROADCAST_TO":
+            shp = tuple(int(x) for x in get_c(ins[1]).ravel())
+            c0 = get_c(ins[0])
+            val = np.broadcast_to(c0, shp).copy() if c0 is not None else None
+            set_t(outs[0], val, shp, ts[ins[0]]["type"])
+            if val is not None: continue
+        elif name == "REVERSE_SEQUENCE":
+            s0 = ts[ins[0]]["shape"]
+            val = None
+            if all_const:
+                arr = get_c(ins[0]).copy()
+                lens = [int(x) for x in get_c(ins[1]).ravel()]
+                sd, bd = opt.get("seq_dim", 0), opt.get("batch_dim", 0)
+                for b, sl in enumerate(lens):
+                    if sl > 1:
+                        idx_b = [slice(None)] * len(s0)
+                        idx_b[bd] = b
+                        sub = arr[tuple(idx_b)]
+                        sd_adj = sd - (1 if sd > bd else 0)
+                        sl_idx = [slice(None)] * sub.ndim
+                        sl_idx[sd_adj] = slice(0, sl)
+                        rev_idx = [slice(None)] * sub.ndim
+                        rev_idx[sd_adj] = slice(sl - 1, None, -1)
+                        sub[tuple(sl_idx)] = sub[tuple(rev_idx)]
+                val = arr
+            set_t(outs[0], val, s0, ts[ins[0]]["type"])
             if val is not None: continue
         elif name == "RANGE":
             val = np.arange(int(get_c(ins[0])), int(get_c(ins[1])), int(get_c(ins[2])), dtype=np.int32)
@@ -408,15 +491,15 @@ def propagate_and_fold(tensors, sg_in, sg_out, ops, input_overrides=None, is_dyn
             ax = int(get_c(ins[1]).item())
             s0 = list(ts[ins[0]]["shape"])
             if ax < 0: ax += len(s0) + 1
-            os = tuple(s0[:ax] + [1] + s0[ax:])
+            os_ = tuple(s0[:ax] + [1] + s0[ax:])
             val = np.expand_dims(get_c(ins[0]), axis=ax) if get_c(ins[0]) is not None else None
-            set_t(outs[0], val, os, ts[ins[0]]["type"])
+            set_t(outs[0], val, os_, ts[ins[0]]["type"])
             if val is not None: continue
         elif name == "SQUEEZE":
             s0 = ts[ins[0]]["shape"]
-            os = tuple(d for d in s0 if d != 1)
+            os_ = tuple(d for d in s0 if d != 1)
             val = np.squeeze(get_c(ins[0])) if all_const else None
-            set_t(outs[0], val, os, ts[ins[0]]["type"])
+            set_t(outs[0], val, os_, ts[ins[0]]["type"])
             if val is not None: continue
         elif name == "RESHAPE":
             s0 = ts[ins[0]]["shape"]
@@ -431,16 +514,16 @@ def propagate_and_fold(tensors, sg_in, sg_out, ops, input_overrides=None, is_dyn
         elif name == "TRANSPOSE":
             perm = tuple(int(x) for x in get_c(ins[1]).ravel())
             s0 = ts[ins[0]]["shape"]
-            os = tuple(s0[p] for p in perm)
+            os_ = tuple(s0[p] for p in perm)
             val = np.transpose(get_c(ins[0]), perm).copy() if get_c(ins[0]) is not None else None
-            set_t(outs[0], val, os, ts[ins[0]]["type"])
+            set_t(outs[0], val, os_, ts[ins[0]]["type"])
             if val is not None: continue
         elif name == "TILE":
             reps = tuple(int(x) for x in get_c(ins[1]).ravel())
             s0 = ts[ins[0]]["shape"]
-            os = tuple(a * b for a, b in zip(s0, reps))
+            os_ = tuple(a * b for a, b in zip(s0, reps))
             val = np.tile(get_c(ins[0]), reps) if get_c(ins[0]) is not None else None
-            set_t(outs[0], val, os, ts[ins[0]]["type"])
+            set_t(outs[0], val, os_, ts[ins[0]]["type"])
             if val is not None: continue
         elif name == "CONCATENATION":
             ax = opt.get("axis", 0)
@@ -454,26 +537,26 @@ def propagate_and_fold(tensors, sg_in, sg_out, ops, input_overrides=None, is_dyn
             b = [int(x) for x in get_c(ins[1]).ravel()]
             sz = [int(x) for x in get_c(ins[2]).ravel()]
             s0 = ts[ins[0]]["shape"]
-            os = tuple((s0[a] - b[a]) if sz[a] == -1 else sz[a] for a in range(len(s0)))
+            os_ = tuple((s0[a] - b[a]) if sz[a] == -1 else sz[a] for a in range(len(s0)))
             val = None
             if get_c(ins[0]) is not None:
-                sl = tuple(slice(b[a], b[a] + os[a]) for a in range(len(s0)))
+                sl = tuple(slice(b[a], b[a] + os_[a]) for a in range(len(s0)))
                 val = get_c(ins[0])[sl].copy()
-            set_t(outs[0], val, os, ts[ins[0]]["type"])
+            set_t(outs[0], val, os_, ts[ins[0]]["type"])
             if val is not None: continue
         elif name == "STRIDED_SLICE":
-            val, os = strided_slice_eval(
+            val, os_ = strided_slice_eval(
                 get_c(ins[0]), ts[ins[0]]["shape"],
                 get_c(ins[1]).ravel(), get_c(ins[2]).ravel(), get_c(ins[3]).ravel(), opt
             )
-            set_t(outs[0], val, os, ts[ins[0]]["type"])
+            set_t(outs[0], val, os_, ts[ins[0]]["type"])
             if val is not None: continue
         elif name == "PAD":
             pads = get_c(ins[1])
             s0 = ts[ins[0]]["shape"]
-            os = tuple(int(s0[a] + pads[a, 0] + pads[a, 1]) for a in range(len(s0)))
+            os_ = tuple(int(s0[a] + pads[a, 0] + pads[a, 1]) for a in range(len(s0)))
             val = np.pad(get_c(ins[0]), [(int(pads[a, 0]), int(pads[a, 1])) for a in range(len(s0))]) if get_c(ins[0]) is not None else None
-            set_t(outs[0], val, os, ts[ins[0]]["type"])
+            set_t(outs[0], val, os_, ts[ins[0]]["type"])
             if val is not None: continue
         elif name == "SPLIT":
             ax = int(get_c(ins[0]).item())
@@ -496,9 +579,9 @@ def propagate_and_fold(tensors, sg_in, sg_out, ops, input_overrides=None, is_dyn
             s0 = ts[ins[0]]["shape"]
             axes_norm = {a + len(s0) if a < 0 else a for a in axes}
             kd = bool(opt.get("keep_dims", 0))
-            os = tuple((1 if a in axes_norm else s0[a]) if kd else s0[a]
-                       for a in range(len(s0)) if kd or a not in axes_norm)
-            set_t(outs[0], None, os, "bool" if name == "REDUCE_ALL" else ts[ins[0]]["type"])
+            os_ = tuple((1 if a in axes_norm else s0[a]) if kd else s0[a]
+                        for a in range(len(s0)) if kd or a not in axes_norm)
+            set_t(outs[0], None, os_, "bool" if name == "REDUCE_ALL" else ts[ins[0]]["type"])
         elif name == "CUMSUM":
             ax = int(get_c(ins[1]).item())
             s0 = ts[ins[0]]["shape"]
@@ -513,20 +596,19 @@ def propagate_and_fold(tensors, sg_in, sg_out, ops, input_overrides=None, is_dyn
             depth = int(get_c(ins[1]).item())
             ax = opt.get("axis", -1)
             if ax < 0: ax += len(s0) + 1
-            os = tuple(s0[:ax] + [depth] + s0[ax:])
-            set_t(outs[0], None, os, ts[ins[2]]["type"])
+            os_ = tuple(s0[:ax] + [depth] + s0[ax:])
+            set_t(outs[0], None, os_, ts[ins[2]]["type"])
         elif name == "FULLY_CONNECTED":
             s0 = ts[ins[0]]["shape"]
             sw = ts[ins[1]]["shape"]
             out_n = sw[0]
             if opt.get("keep_nd", 0):
-                os = s0[:-1] + (out_n,)
+                os_ = s0[:-1] + (out_n,)
             else:
                 m = int(np.prod(s0[:-1])) if len(s0) > 1 else 1
-                os = (m, out_n)
-            set_t(outs[0], None, os, "f32")
+                os_ = (m, out_n)
+            set_t(outs[0], None, os_, "f32")
         elif name == "BATCH_MATMUL":
-            # Pre-dequantize tiny i8 relative-pos projection tables cleanly to f32
             if ts[ins[1]]["type"] == "i8" and ts[ins[1]]["const"] is not None:
                 sc = float(ts[ins[1]]["scales"][0])
                 ts[ins[1]]["const"] = (ts[ins[1]]["const"].astype(np.float32) * sc).astype(np.float32)
@@ -538,61 +620,55 @@ def propagate_and_fold(tensors, sg_in, sg_out, ops, input_overrides=None, is_dyn
             n = s1[-2] if opt.get("adj_y", 0) else s1[-1]
             set_t(outs[0], None, b + (m, n), "f32")
         elif name == "DEPTHWISE_CONV_2D":
-            b, h, w, c = ts[ins[0]]["shape"]
-            _, kh, kw, _ = ts[ins[1]]["shape"]
+            b, h, w, _ = ts[ins[0]]["shape"]
+            _, kh, kw, c_out = ts[ins[1]]["shape"]
             sh, sw = opt.get("sh", 1), opt.get("sw", 1)
-            oh = (h - kh) // sh + 1
-            ow = (w - kw) // sw + 1
-            set_t(outs[0], None, (b, oh, ow, c), "f32")
+            oh = (h + sh - 1) // sh if opt.get("pad", "VALID") == "SAME" else (h - kh) // sh + 1
+            ow = (w + sw - 1) // sw if opt.get("pad", "VALID") == "SAME" else (w - kw) // sw + 1
+            set_t(outs[0], None, (b, oh, ow, c_out), "f32")
         elif name in ("MAX_POOL_2D", "AVERAGE_POOL_2D"):
             b, h, w, c = ts[ins[0]]["shape"]
             sh, sw = opt.get("sh", 1), opt.get("sw", 1)
             oh = (h + sh - 1) // sh if opt.get("pad", "SAME") == "SAME" else (h - opt.get("fh", 1)) // sh + 1
             ow = (w + sw - 1) // sw if opt.get("pad", "SAME") == "SAME" else (w - opt.get("fw", 1)) // sw + 1
             set_t(outs[0], None, (b, oh, ow, c), "f32")
-        elif name == "LSTM":
+        elif name in ("LSTM", "UNIDIRECTIONAL_SEQUENCE_LSTM"):
             s0 = ts[ins[0]]["shape"]
-            ncell = ts[ins[1]]["shape"][0]
-            set_t(outs[0], None, (s0[0], ncell), "f32")
+            ncell = ts[ins[16]]["shape"][0] if (len(ins) > 16 and ins[16] >= 0) else ts[ins[1]]["shape"][0]
+            set_t(outs[0], None, s0[:-1] + (ncell,), "f32")
         elif name == "EMBEDDING_LOOKUP":
-            os = ts[ins[0]]["shape"] + ts[ins[1]]["shape"][1:]
-            set_t(outs[0], None, os, ts[ins[1]]["type"])
+            os_ = ts[ins[0]]["shape"] + ts[ins[1]]["shape"][1:]
+            set_t(outs[0], None, os_, ts[ins[1]]["type"])
             ts[outs[0]]["scales"] = ts[ins[1]]["scales"].copy()
         elif name == "GATHER":
-            os = ts[ins[1]]["shape"] + ts[ins[0]]["shape"][1:]
-            set_t(outs[0], None, os, ts[ins[0]]["type"])
+            os_ = ts[ins[1]]["shape"] + ts[ins[0]]["shape"][1:]
+            set_t(outs[0], None, os_, ts[ins[0]]["type"])
             ts[outs[0]]["scales"] = ts[ins[0]]["scales"].copy()
         elif name == "GATHER_ND":
-            sp = ts[ins[0]]["shape"]
-            si = ts[ins[1]]["shape"]
-            os = si[:-1] + sp[si[-1]:]
-            set_t(outs[0], None, os, ts[ins[0]]["type"])
+            sp, si = ts[ins[0]]["shape"], ts[ins[1]]["shape"]
+            set_t(outs[0], None, si[:-1] + sp[si[-1]:], ts[ins[0]]["type"])
         elif name == "DEQUANTIZE":
+            c0 = get_c(ins[0])
+            if c0 is not None:
+                sc = ts[ins[0]]["scales"]
+                if len(sc) == 1:
+                    val = (c0.astype(np.float32) * float(sc[0])).astype(np.float32)
+                elif len(sc) > 1:
+                    qdim = ts[ins[0]]["qdim"]
+                    bshp = [1] * len(c0.shape)
+                    bshp[qdim] = len(sc)
+                    val = (c0.astype(np.float32) * sc.reshape(bshp)).astype(np.float32)
+                else:
+                    val = c0.astype(np.float32)
+                set_t(outs[0], val, ts[ins[0]]["shape"], "f32")
+                continue
             set_t(outs[0], None, ts[ins[0]]["shape"], "f32")
         elif name == "TOPK_V2":
             s0 = ts[ins[0]]["shape"]
             k = int(get_c(ins[1]).item())
-            os = s0[:-1] + (k,)
-            set_t(outs[0], None, os, ts[ins[0]]["type"])
-            set_t(outs[1], None, os, "i32")
-        elif name == "L2_NORMALIZATION":
-            val = None
-            if all_const:
-                a = get_c(ins[0]).astype(np.float32)
-                nrm = np.sqrt(np.maximum(np.sum(a * a, axis=-1, keepdims=True), 1e-12))
-                val = apply_act((a / nrm).astype(np.float32), opt.get("act", "NONE"))
-            set_t(outs[0], val, ts[ins[0]]["shape"], "f32")
-            if val is not None: continue
-        elif name == "UNPACK":
-            ax = opt.get("axis", 0)
-            s0 = list(ts[ins[0]]["shape"])
-            if ax < 0: ax += len(s0)
-            os_ = tuple(s0[:ax] + s0[ax + 1:])
-            c0 = get_c(ins[0])
-            for idx_o, oi in enumerate(outs):
-                v = np.take(c0, idx_o, axis=ax).copy() if c0 is not None else None
-                set_t(oi, v, os_, ts[ins[0]]["type"])
-            if c0 is not None: continue
+            os_ = s0[:-1] + (k,)
+            set_t(outs[0], None, os_, ts[ins[0]]["type"])
+            set_t(outs[1], None, os_, "i32")
         else:
             raise RuntimeError(f"Unsupported op during shape propagation: {name}")
 
@@ -882,6 +958,24 @@ def compile_graph(name, path, input_overrides=None, is_dynamic=False):
     }
 
 
+def make_meta_graph(name, tensors_dict):
+    live_ts = []
+    for tname, arr in tensors_dict.items():
+        dt_id = NP_TO_DT[arr.dtype]
+        tp = next(k for k, v in DTYPE_STR_TO_ID.items() if v == dt_id)
+        live_ts.append({
+            "shape": tuple(arr.shape), "type": tp, "name": tname,
+            "scales": np.zeros((0,), dtype=np.float32), "qdim": 0, "is_var": False,
+            "const": np.ascontiguousarray(arr),
+        })
+    return {
+        "name": name, "is_dynamic": 0, "domain_idx": 0xFF,
+        "tensors": live_ts, "in_tids": [], "out_tids": [],
+        "state_entries": [], "var_entries": [], "ops": [],
+        "arena_off": [0] * len(live_ts), "scratch_bytes": 64, "state_arena_bytes": 64,
+    }
+
+
 def write_conch_bin(graphs, out_path):
     blobs = []
     blob_map = {}
@@ -900,7 +994,6 @@ def write_conch_bin(graphs, out_path):
         blobs.append(raw)
         return bid
 
-    # Pre-register all tensor constant blobs + scale blobs
     for g in graphs:
         g["t_meta"] = []
         for tid, t in enumerate(g["tensors"]):
@@ -909,52 +1002,40 @@ def write_conch_bin(graphs, out_path):
             qmode = 0
             if sc_bid != 0xFFFFFFFF:
                 qmode = 1 if len(t["scales"]) == 1 else (3 if t["qdim"] == 3 else 2)
-            dims = list(t["shape"]) + [1] * (4 - len(t["shape"]))
+            dims = list(t["shape"]) + [1] * (MAX_DIMS - len(t["shape"]))
             g["t_meta"].append((
                 DTYPE_STR_TO_ID[t["type"]], len(t["shape"]),
                 1 if t["const"] is not None else 0, qmode,
-                dims[:4], bid, sc_bid, g["arena_off"][tid]
+                dims[:MAX_DIMS], bid, sc_bid, g["arena_off"][tid]
             ))
 
-    # Serialize graph payloads
     g_payloads = []
     for g in graphs:
         buf = bytearray()
         for dt, nd, ic, qm, dims, bid, sbid, aoff in g["t_meta"]:
-            buf.extend(struct.pack("<BBBB4iIII", dt, nd, ic, qm, *dims, bid, sbid, aoff))
-        for tid in g["in_tids"]:
-            buf.extend(struct.pack("<H", tid))
-        for tid in g["out_tids"]:
-            buf.extend(struct.pack("<H", tid))
-        for ii, oi, off, nb in g["state_entries"]:
-            buf.extend(struct.pack("<HHII", ii, oi, off, nb))
-        for tid, off, nb in g["var_entries"]:
-            buf.extend(struct.pack("<HII", tid, off, nb))
+            buf.extend(struct.pack("<BBBB6iIII", dt, nd, ic, qm, *dims, bid, sbid, aoff))
+        for tid in g["in_tids"]: buf.extend(struct.pack("<H", tid))
+        for tid in g["out_tids"]: buf.extend(struct.pack("<H", tid))
+        for ii, oi, off, nb in g["state_entries"]: buf.extend(struct.pack("<HHII", ii, oi, off, nb))
+        for tid, off, nb in g["var_entries"]: buf.extend(struct.pack("<HII", tid, off, nb))
 
         io_pool = []
         op_recs = bytearray()
         for op in g["ops"]:
             io_start = len(io_pool)
-            for t in op["ins"]:
-                io_pool.append(NO_TID if t < 0 else t)
-            for t in op["outs"]:
-                io_pool.append(t)
+            for t in op["ins"]: io_pool.append(NO_TID if t < 0 else t)
+            for t in op["outs"]: io_pool.append(t)
             p = [0] * 8
-            opt = op["opt"]
-            nm = op["op"]
-            if nm in ("ADD", "SUB", "MUL", "DIV"):
-                p[0] = ACT_MAP.get(opt.get("act", "NONE"), 0)
-            elif nm == "CAST":
-                p[0] = DTYPE_STR_TO_ID[g["tensors"][op["outs"][0]]["type"]]
-            elif nm in ("MEAN", "SUM", "REDUCE_ALL"):
-                p[0] = int(opt.get("keep_dims", 0))
+            opt, nm = op["opt"], op["op"]
+            if nm in ("ADD", "SUB", "MUL", "DIV"): p[0] = ACT_MAP.get(opt.get("act", "NONE"), 0)
+            elif nm == "CAST": p[0] = DTYPE_STR_TO_ID[g["tensors"][op["outs"][0]]["type"]]
+            elif nm in ("MEAN", "SUM", "REDUCE_ALL"): p[0] = int(opt.get("keep_dims", 0))
             elif nm == "FULLY_CONNECTED":
                 p[0] = ACT_MAP.get(opt.get("act", "NONE"), 0)
                 p[1] = int(opt.get("keep_nd", 0))
                 p[2] = int(opt.get("asym_q", 0))
             elif nm == "BATCH_MATMUL":
-                p[0] = int(opt.get("adj_x", 0))
-                p[1] = int(opt.get("adj_y", 0))
+                p[0], p[1] = int(opt.get("adj_x", 0)), int(opt.get("adj_y", 0))
             elif nm == "DEPTHWISE_CONV_2D":
                 p[0] = PAD_MAP[opt.get("pad", "VALID")]
                 p[1], p[2], p[3] = opt.get("sw", 1), opt.get("sh", 1), opt.get("dm", 1)
@@ -964,43 +1045,32 @@ def write_conch_bin(graphs, out_path):
                 p[0] = PAD_MAP[opt.get("pad", "SAME")]
                 p[1], p[2], p[3], p[4] = opt.get("sw", 1), opt.get("sh", 1), opt.get("fw", 1), opt.get("fh", 1)
                 p[5] = ACT_MAP.get(opt.get("act", "NONE"), 0)
-            elif nm == "LSTM":
+            elif nm in ("LSTM", "UNIDIRECTIONAL_SEQUENCE_LSTM"):
                 p[0] = struct.unpack("<i", struct.pack("<f", float(opt.get("cell_clip", 0.0))))[0]
                 p[1] = struct.unpack("<i", struct.pack("<f", float(opt.get("proj_clip", 0.0))))[0]
+                p[2] = int(opt.get("time_major", 1))
             elif nm in ("GATHER", "GATHER_F32"):
                 p[0], p[1] = opt.get("axis", 0), opt.get("batch_dims", 0)
-            elif nm == "ONE_HOT":
-                p[0] = opt.get("axis", -1)
-            elif nm == "CONCATENATION":
-                p[0] = opt.get("axis", 0)
-            elif nm in ("SPLIT", "SPLIT_V"):
-                p[0] = opt.get("num_splits", 2)
+            elif nm == "ONE_HOT": p[0] = opt.get("axis", -1)
+            elif nm == "CONCATENATION": p[0] = opt.get("axis", 0)
+            elif nm in ("SPLIT", "SPLIT_V"): p[0] = opt.get("num_splits", len(op["outs"]))
             elif nm == "STRIDED_SLICE":
                 p[0], p[1], p[2], p[3], p[4] = opt.get("bm", 0), opt.get("em", 0), opt.get("ell", 0), opt.get("na", 0), opt.get("sa", 0)
-            elif nm == "PACK":
-                p[0], p[1] = opt.get("count", 0), opt.get("axis", 0)
-            elif nm == "CUMSUM":
-                p[0], p[1] = int(opt.get("exclusive", 0)), int(opt.get("reverse", 0))
-            elif nm == "FUSED_LAYERNORM":
-                p[0] = struct.unpack("<i", struct.pack("<f", float(opt.get("eps", 1e-6))))[0]
-            elif nm == "L2_NORMALIZATION":
-                p[0] = ACT_MAP.get(opt.get("act", "NONE"), 0)
-            elif nm == "UNPACK":
-                p[0] = opt.get("num", len(op["outs"]))
-                p[1] = opt.get("axis", 0)
+            elif nm == "PACK": p[0], p[1] = opt.get("count", 0), opt.get("axis", 0)
+            elif nm == "CUMSUM": p[0], p[1] = int(opt.get("exclusive", 0)), int(opt.get("reverse", 0))
+            elif nm == "FUSED_LAYERNORM": p[0] = struct.unpack("<i", struct.pack("<f", float(opt.get("eps", 1e-6))))[0]
+            elif nm == "L2_NORMALIZATION": p[0] = ACT_MAP.get(opt.get("act", "NONE"), 0)
+            elif nm == "UNPACK": p[0], p[1] = opt.get("num", len(op["outs"])), opt.get("axis", 0)
+            elif nm == "REVERSE_SEQUENCE": p[0], p[1] = opt.get("seq_dim", 0), opt.get("batch_dim", 0)
 
             op_recs.extend(struct.pack("<HBBH8i", OP_IDS[nm], len(op["ins"]), len(op["outs"]), io_start, *p))
 
         buf.extend(op_recs)
-        for tid in io_pool:
-            buf.extend(struct.pack("<H", tid))
+        for tid in io_pool: buf.extend(struct.pack("<H", tid))
         g["io_pool_len"] = len(io_pool)
         g_payloads.append(bytes(buf))
 
-    # Write final CNCHBIN3 binary with 64-byte aligned blobs & graph payloads
-    header_sz = 16
-    blob_tbl_sz = len(blobs) * 16
-    g_hdr_sz = len(graphs) * 68  # 32 + 4 + 12 + 16 + 4 = 68 bytes
+    header_sz, blob_tbl_sz, g_hdr_sz = 16, len(blobs) * 16, len(graphs) * 68
     cur = (header_sz + blob_tbl_sz + g_hdr_sz + 63) & ~63
 
     blob_offs = []
@@ -1016,35 +1086,23 @@ def write_conch_bin(graphs, out_path):
         cur += len(pl)
 
     out = bytearray(cur)
-    struct.pack_into("<8sII", out, 0, b"CNCHBIN3", len(blobs), len(graphs))
-
+    struct.pack_into("<8sII", out, 0, b"CNCHBIN4", len(blobs), len(graphs))
     pos = header_sz
     for off, sz in blob_offs:
-        struct.pack_into("<QQ", out, pos, off, sz)
-        pos += 16
-
+        struct.pack_into("<QQ", out, pos, off, sz); pos += 16
     for g, (goff, gsz) in zip(graphs, g_offs):
         nm_b = g["name"].encode("ascii")[:31]
-        struct.pack_into(
-            "<32sBBHHHHHHIIQI",
-            out, pos,
-            nm_b, g["is_dynamic"], g["domain_idx"],
-            len(g["tensors"]), len(g["ops"]), len(g["in_tids"]), len(g["out_tids"]),
-            len(g["state_entries"]), len(g["var_entries"]),
-            g["scratch_bytes"], g["state_arena_bytes"],
-            goff, g["io_pool_len"]
-        )
+        struct.pack_into("<32sBBHHHHHHIIQI", out, pos, nm_b, g["is_dynamic"], g["domain_idx"],
+                         len(g["tensors"]), len(g["ops"]), len(g["in_tids"]), len(g["out_tids"]),
+                         len(g["state_entries"]), len(g["var_entries"]), g["scratch_bytes"],
+                         g["state_arena_bytes"], goff, g["io_pool_len"])
         pos += 68
-
-    for raw, (off, _) in zip(blobs, blob_offs):
-        out[off:off + len(raw)] = raw
-    for pl, (off, _) in zip(g_payloads, g_offs):
-        out[off:off + len(pl)] = pl
+    for raw, (off, _) in zip(blobs, blob_offs): out[off:off + len(raw)] = raw
+    for pl, (off, _) in zip(g_payloads, g_offs): out[off:off + len(pl)] = pl
 
     with open(out_path, "wb") as f:
         f.write(out)
-    dedup_mb = sum(len(b) for b in blobs) / (1024 * 1024)
-    print(f"\nWrote {out_path} ({len(out)/(1024*1024):.2f} MB; {len(blobs)} unique blobs = {dedup_mb:.2f} MB)")
+    print(f"\nWrote {out_path} ({len(out)/(1024*1024):.2f} MB; {len(blobs)} unique blobs)")
 
 
 class SquashFSv4:
@@ -1134,7 +1192,12 @@ class SquashFSv4:
             self._frag_cache[frag_idx] = raw if uncomp else self._decomp(raw)
         return self._frag_cache[frag_idx]
 
-    def extract_all(self, out_dir, wanted_suffixes=(".tflite", ".mean_stddev", ".syms.compact", ".endpointer_portable_lstm_model")):
+    def extract_all(self, out_dir, wanted_suffixes=(
+        ".tflite", ".mean_stddev", ".syms.compact", ".endpointer_portable_lstm_model",
+        ".scd.encoder", ".scd.decoder", ".scd.joint_model", ".scd.syms",
+        "application_params_langid_stream_multiclass_ONDEVICE",
+        "SODA_V2_acoustic_meanstddev_vector", "SODA_V2_vocabulary.syms",
+    )):
         def walk(ino_ref, rel_path):
             blk_rel = (ino_ref >> 16) & 0xFFFFFFFF
             off = ino_ref & 0xFFFF
@@ -1279,6 +1342,39 @@ def maybe_export_vocabs(e2e_dir):
             print(f"Wrote {dst} ({len(syms)} syms)")
 
 
+def _read_pb_varint(buf, pos):
+    val, shift = 0, 0
+    while True:
+        b = buf[pos]; pos += 1
+        val |= (b & 0x7f) << shift
+        if not (b & 0x80): return val, pos
+        shift += 7
+
+
+def _parse_pb_flat(buf):
+    pos, out = 0, []
+    while pos < len(buf):
+        tag, pos = _read_pb_varint(buf, pos)
+        fn, wt = tag >> 3, tag & 7
+        if wt == 0: val, pos = _read_pb_varint(buf, pos); out.append((fn, val))
+        elif wt == 2: ln, pos = _read_pb_varint(buf, pos); out.append((fn, buf[pos:pos + ln])); pos += ln
+        elif wt == 1: out.append((fn, buf[pos:pos + 8])); pos += 8
+        elif wt == 5: out.append((fn, buf[pos:pos + 4])); pos += 4
+        else: raise ValueError(f"Unsupported wire type {wt}")
+    return out
+
+
+def _load_pb_mean_invstd(path, dim):
+    with open(path, "rb") as f:
+        fields = _parse_pb_flat(f.read())
+    f1 = b"".join(v for k, v in fields if k == 1 and isinstance(v, bytes))
+    f2 = b"".join(v for k, v in fields if k == 2 and isinstance(v, bytes))
+    m = np.frombuffer(f1, dtype="<f4")[:dim].copy()
+    s = np.frombuffer(f2, dtype="<f4")[:dim].copy()
+    inv = np.where(s != 0.0, 1.0 / s, 1.0).astype(np.float32)
+    return np.concatenate([m, inv]).astype(np.float32)
+
+
 def main():
     ap = argparse.ArgumentParser(description="Download/unpack SODA en_us models and compile to conch_en_us.bin")
     ap.add_argument("model_dir", help="Target SODAModels/ directory (downloaded & unpacked if missing)")
@@ -1294,7 +1390,7 @@ def main():
     maybe_export_vocabs(e2e)
 
     graphs = []
-    print("Compiling SODA models -> CNCHBIN3:")
+    print("Compiling SODA models -> CNCHBIN4:")
     for t in chunks:
         graphs.append(compile_graph(f"enc1_t{t}", os.path.join(e2e, "large-encoder.tflite"), {0: (1, t, 1024)}))
     for t in chunks:
@@ -1306,29 +1402,87 @@ def main():
     graphs.append(compile_graph("joint2", os.path.join(e2e, "large-joint_posterior_1.tflite")))
     graphs.append(compile_graph("prior2", os.path.join(e2e, "large-joint_prior_1.tflite")))
 
-    aux_p = os.path.join(e2e, "large-joint_aux.tflite")
-    if os.path.exists(aux_p):
-        graphs.append(compile_graph("joint_aux", aux_p))
+    for name, rel, dyn in [
+        ("joint_aux", os.path.join(e2e, "large-joint_aux.tflite"), False),
+        ("rescore_ac", os.path.join(e2e, "large-rank_candidates_acoustic.tflite"), True),
+        ("rescore_lm", os.path.join(e2e, "large-rank_candidates.tflite"), False),
+        ("enhancer", os.path.join(mdir, "enhancer/VOICE_CLEANER_20230925_VOICE_CLEANER.tflite"), False),
+        ("ep", os.path.join(mdir, "acousticmodel/SODA_LARGE_DICTATION_EP_UNIFIED_FRONTEND.endpointer_portable_lstm_model"), False),
+        ("speakerid", os.path.join(mdir, "voice_match/SODA_speakerid.tflite"), False),
+        ("diar_spk", os.path.join(mdir, "voice_match/DIARIZATION_speakerid.tflite"), False),
+        ("langid", os.path.join(mdir, "langid/ONDEVICE_langid.tflite"), False),
+        ("scd_enc", os.path.join(mdir, "diarization/SODA_SPEAKER_TURN.scd.encoder"), False),
+        ("scd_dec", os.path.join(mdir, "diarization/SODA_SPEAKER_TURN.scd.decoder"), False),
+        ("scd_joint", os.path.join(mdir, "diarization/SODA_SPEAKER_TURN.scd.joint_model"), False),
+        ("mm_ac", os.path.join(mdir, "magic_mic/SODA_V2_acoustic_model.int8.tflite"), False),
+        ("mm_comb", os.path.join(mdir, "magic_mic/SODA_V2_model.int8.tflite"), False),
+    ]:
+        if os.path.exists(rel):
+            graphs.append(compile_graph(name, rel, is_dynamic=dyn))
 
-    ac_p = os.path.join(e2e, "large-rank_candidates_acoustic.tflite")
-    if os.path.exists(ac_p):
-        graphs.append(compile_graph("rescore_ac", ac_p, is_dynamic=True))
+    # Pack auxiliary metadata tables inside conch_en_us.bin (zero external runtime files)
+    lid_p = os.path.join(mdir, "langid/application_params_langid_stream_multiclass_ONDEVICE")
+    if os.path.exists(lid_p):
+        lmap = {}
+        with open(lid_p, "rb") as f:
+            for fn, raw in _parse_pb_flat(f.read()):
+                if fn == 2 and isinstance(raw, bytes):
+                    sub = dict(_parse_pb_flat(raw))
+                    lmap[int(sub[2])] = sub[1].decode("utf-8", errors="replace")
+        pool = bytearray()
+        for idx in range(79):
+            s = lmap.get(idx, f"id{idx}").encode("utf-8")
+            pool.extend(s); pool.append(0)
+        graphs.append(make_meta_graph("meta_langid", {"langs": np.frombuffer(bytes(pool), dtype=np.uint8)}))
 
-    lm_p = os.path.join(e2e, "large-rank_candidates.tflite")
-    if os.path.exists(lm_p):
-        graphs.append(compile_graph("rescore_lm", lm_p))
+    scd_ms = os.path.join(mdir, "diarization/SODA_SPEAKER_TURN.scd.mean_stddev")
+    scd_sy = os.path.join(mdir, "diarization/SODA_SPEAKER_TURN.scd.syms")
+    if os.path.exists(scd_ms) and os.path.exists(scd_sy):
+        stats = _load_pb_mean_invstd(scd_ms, 512)
+        sym_map = {}
+        with open(scd_sy, "r", encoding="utf-8") as f:
+            for line in f:
+                if line.strip():
+                    k, v = line.strip().split("\t")
+                    sym_map[int(v)] = k
+        max_id = max(sym_map.keys()) if sym_map else 0
+        pool = bytearray()
+        for i in range(max_id + 1):
+            pool.extend(sym_map.get(i, f"<{i}>").encode("utf-8")); pool.append(0)
+        graphs.append(make_meta_graph("meta_scd", {
+            "stats": stats,
+            "syms": np.frombuffer(bytes(pool), dtype=np.uint8),
+        }))
 
-    vc_p = os.path.join(mdir, "enhancer/VOICE_CLEANER_20230925_VOICE_CLEANER.tflite")
-    if os.path.exists(vc_p):
-        graphs.append(compile_graph("enhancer", vc_p))
-
-    ep_p = os.path.join(mdir, "acousticmodel/SODA_LARGE_DICTATION_EP_UNIFIED_FRONTEND.endpointer_portable_lstm_model")
-    if os.path.exists(ep_p):
-        graphs.append(compile_graph("ep", ep_p))
-
-    vm_p = os.path.join(mdir, "voice_match/SODA_speakerid.tflite")
-    if os.path.exists(vm_p):
-        graphs.append(compile_graph("speakerid", vm_p))
+    mm_ms = os.path.join(mdir, "magic_mic/SODA_V2_acoustic_meanstddev_vector")
+    mm_sy = os.path.join(mdir, "magic_mic/SODA_V2_vocabulary.syms")
+    if os.path.exists(mm_ms) and os.path.exists(mm_sy):
+        stats = _load_pb_mean_invstd(mm_ms, 40)
+        words = []
+        with open(mm_sy, "rb") as f:
+            vd = f.read()
+        if struct.unpack_from("<i", vd, 0)[0] == 2125658996:
+            off = 8 + struct.unpack_from("<i", vd, 4)[0]
+            _, nsyms = struct.unpack_from("<qq", vd, off); off += 16
+            for _ in range(nsyms):
+                sl = struct.unpack_from("<i", vd, off)[0]; off += 4
+                sym_b = vd[off:off + sl]; off += sl
+                key = struct.unpack_from("<q", vd, off)[0]; off += 8
+                words.append((sym_b, int(key)))
+        words.sort(key=lambda kv: kv[0])
+        wpool = bytearray()
+        woffs = np.zeros((len(words),), dtype=np.int32)
+        wids = np.zeros((len(words),), dtype=np.int64)
+        for i, (wb, wid) in enumerate(words):
+            woffs[i] = len(wpool)
+            wpool.extend(wb); wpool.append(0)
+            wids[i] = wid
+        graphs.append(make_meta_graph("meta_mm", {
+            "stats": stats,
+            "words": np.frombuffer(bytes(wpool), dtype=np.uint8),
+            "offs": woffs,
+            "ids": wids,
+        }))
 
     out_path = args.output or os.path.join(mdir, "conch_en_us.bin")
     write_conch_bin(graphs, out_path)

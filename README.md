@@ -137,3 +137,13 @@ gasr <model_dir_or_bin> (--wav <file.wav> | --stdin) [options]
 | `--vm-thresh <float>` | `0.50` | Minimum cosine similarity (`0..1`) required for `--voice-match` identification. |
 | `--list-speakers` | — | List enrolled speaker names in `--speaker-db` and exit. |
 | `--delete-speaker <name>` | — | Remove an enrolled speaker from `--speaker-db` and exit. |
+
+### Auxiliary Subsystems (`langid`, `diarize`, `scd`, `magic-mic`)
+
+| Flag | Default | Description |
+| :--- | :--- | :--- |
+| `--langid` | off | Enable speech-gated streaming Language ID (`ONDEVICE_langid`, top-3 languages + probabilities). |
+| `--diarize` | off | Enable online speaker diarization (`DIARIZATION_speakerid`, clustering + `--speaker-db` profile matching). |
+| `--scd` | off | Enable streaming character RNN-T Speaker Turn Detector (`SODA_SPEAKER_TURN.scd`). |
+| `--magic-mic` | off | Enable Magic Mic multimodal EOS predictor (`SODA_V2` acoustic + 10-word semantic context). |
+| `--all-extras` | off | Shorthand enabling `--langid`, `--diarize`, `--scd`, `--ep`, and `--magic-mic`. |
