@@ -1,11 +1,13 @@
 #define _POSIX_C_SOURCE 200809L
 #include "conch.h"
 
+#include <errno.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 static double now_sec(void) {
     struct timespec ts;
@@ -23,6 +25,24 @@ static void print_json_escaped(const char* s) {
         else putchar(c);
     }
     putchar('"');
+}
+
+typedef struct {
+    bool jsonl;
+} word_emit_ctx_t;
+
+static void on_word_emit(void* ctx, const char* word, bool is_pass2) {
+    const word_emit_ctx_t* wc = (const word_emit_ctx_t*)ctx;
+    if (!word || !word[0]) return;
+    if (wc && wc->jsonl) {
+        fputs("{\"type\":\"word\",\"word\":", stdout);
+        print_json_escaped(word);
+        printf(",\"pass\":%d}\n", is_pass2 ? 2 : 1);
+    } else {
+        fputs(word, stdout);
+        putchar('\n');
+    }
+    fflush(stdout);
 }
 
 static void print_result(const conch_result_t* r, double dur_s, double elapsed_s, bool jsonl) {
@@ -136,41 +156,47 @@ static int16_t* load_wav_s16_16k(const char* path, int* out_samples) {
 
 static size_t read_exact_stdin(void* dst, size_t nbytes) {
     size_t got = 0; uint8_t* p = (uint8_t*)dst;
-    while (got < nbytes) { size_t r = fread(p + got, 1, nbytes - got, stdin); if (r == 0) break; got += r; }
+    while (got < nbytes) {
+        ssize_t r = read(STDIN_FILENO, p + got, nbytes - got);
+        if (r < 0) { if (errno == EINTR) continue; break; }
+        if (r == 0) break;
+        got += (size_t)r;
+    }
     return got;
 }
 
 static int run_wav(conch_t* c, const char* path, bool stream_sim, int chunk_ms,
-                   bool run_pass2, bool jsonl, const char* enroll_name, const char* speaker_db) {
+                   bool run_pass2, bool word_stream, bool jsonl, const char* enroll_name, const char* speaker_db) {
     int n_samples = 0;
     int16_t* pcm = load_wav_s16_16k(path, &n_samples);
     if (!pcm) return 1;
     double dur = (double)n_samples / 16000.0, t0 = now_sec();
-    if (stream_sim && !enroll_name) {
+    if ((stream_sim || word_stream) && !enroll_name) {
         int step = (16000 * chunk_ms) / 1000; if (step < 160) step = 160;
         char p1[4096], p2[4096], last_p1[4096] = "";
         for (int off = 0; off < n_samples; off += step) {
             int n = n_samples - off; if (n > step) n = step;
             int upd = conch_accept_pcm_s16(c, pcm + off, n, run_pass2, p1, sizeof(p1), p2, sizeof(p2));
-            if (upd > 0 && strcmp(p1, last_p1) != 0) {
+            if (!word_stream && upd > 0 && strcmp(p1, last_p1) != 0) {
                 if (jsonl) { fputs("{\"type\":\"partial\",\"pass1\":", stdout); print_json_escaped(p1); fputs("}\n", stdout); fflush(stdout); }
                 else { printf("\r\x1b[2K[%5.2fs P1] %s", (double)(off + n) / 16000.0, p1); fflush(stdout); }
                 snprintf(last_p1, sizeof(last_p1), "%s", p1);
             }
         }
-        if (!jsonl) putchar('\n');
+        if (!word_stream && !jsonl) putchar('\n');
     } else {
         conch_accept_pcm_s16(c, pcm, n_samples, run_pass2, NULL, 0, NULL, 0);
     }
     conch_result_t res; conch_flush(c, &res);
     double dt = now_sec() - t0;
-    int rc = enroll_name ? save_enrollment(&res, enroll_name, speaker_db, jsonl) : (print_result(&res, dur, dt, jsonl), 0);
+    int rc = enroll_name ? save_enrollment(&res, enroll_name, speaker_db, jsonl)
+                         : (word_stream ? 0 : (print_result(&res, dur, dt, jsonl), 0));
     conch_result_free(&res); free(pcm);
     return rc;
 }
 
 static int run_stdin(conch_t* c, bool use_vad, int silence_ms, float vad_rms, float mic_gain,
-                     bool run_pass2, bool use_ep, bool jsonl,
+                     bool run_pass2, bool use_ep, bool word_stream, bool jsonl,
                      const char* enroll_name, const char* speaker_db) {
     enum { CHUNK_SAMPLES = 960, PREROLL_N = 7 };
     int16_t raw_i16[CHUNK_SAMPLES];
@@ -179,15 +205,39 @@ static int run_stdin(conch_t* c, bool use_vad, int silence_ms, float vad_rms, fl
 
     if (!use_vad) {
         size_t total = 0; double t0 = now_sec();
+        int nv_sil = 0;
         for (;;) {
             size_t got = read_exact_stdin(raw_i16, sizeof(raw_i16)); if (got < 2) break;
             int n = (int)(got / 2);
-            conch_accept_pcm_s16(c, raw_i16, n, run_pass2, NULL, 0, NULL, 0);
+            double sq = 0.0;
+            for (int i = 0; i < n; i++) { double v = (double)raw_i16[i]; sq += v * v; }
+            float rms = (float)sqrt(sq / (double)n);
+            if (mic_gain > 0.0f) {
+                float x[CHUNK_SAMPLES];
+                for (int i = 0; i < n; i++) x[i] = fminf(32767.0f, fmaxf(-32768.0f, (float)raw_i16[i] * mic_gain));
+                conch_accept_pcm_f32_gated(c, x, n, run_pass2, -1, NULL, 0, NULL, 0);
+            } else {
+                conch_accept_pcm_s16(c, raw_i16, n, run_pass2, NULL, 0, NULL, 0);
+            }
+            if (rms < 50.0f) nv_sil++; else nv_sil = 0;
+            bool ep_p = false;
+            if (use_ep && nv_sil == 3) {
+                float ep[4]; conch_ep_probs(c, ep);
+                if ((ep[2] + ep[3]) > 0.70f && ep[0] < 0.20f) ep_p = true;
+            }
+            if (word_stream && (nv_sil == 4 || ep_p) && conch_has_uncommitted(c)) {
+                conch_pause_burst(c);
+            }
+            if (word_stream && nv_sil >= 10 && conch_can_soft_reset(c, 10, 60)) {
+                conch_pause_burst(c);
+                conch_soft_reset(c);
+                nv_sil = 0;
+            }
             total += (size_t)n;
         }
         conch_result_t res; conch_flush(c, &res);
         int rc = enroll_name ? save_enrollment(&res, enroll_name, speaker_db, jsonl)
-                             : (print_result(&res, (double)total / 16000.0, now_sec() - t0, jsonl), 0);
+                             : (word_stream ? 0 : (print_result(&res, (double)total / 16000.0, now_sec() - t0, jsonl), 0));
         conch_result_free(&res);
         return rc;
     }
@@ -218,7 +268,7 @@ static int run_stdin(conch_t* c, bool use_vad, int silence_ms, float vad_rms, fl
             if (calib_n == 8) {
                 for (int i = 0; i < 8; i++) for (int j = i + 1; j < 8; j++)
                     if (calib[j] < calib[i]) { float t = calib[i]; calib[i] = calib[j]; calib[j] = t; }
-                noise_rms = fmaxf(15.0f, 0.5f * (calib[3] + calib[4]));
+                noise_rms = fmaxf(15.0f, 0.5f * (calib[1] + calib[2]));
                 start_thr = fmaxf(40.0f, noise_rms * 2.8f); stop_thr = fmaxf(25.0f, noise_rms * 1.7f);
             }
             continue;
@@ -269,27 +319,35 @@ static int run_stdin(conch_t* c, bool use_vad, int silence_ms, float vad_rms, fl
         for (int i = 0; i < n; i++) scaled[i] = fminf(32767.0f, fmaxf(-32768.0f, x[i] * safe_gain));
 
         int upd = conch_accept_pcm_f32_gated(c, scaled, n, run_pass2, (silent_chunks == 0) ? 1 : 0, p1, sizeof(p1), p2, sizeof(p2));
-        if (!enroll_name && upd > 0 && strcmp(p1, last_p1) != 0) {
+        if (!word_stream && !enroll_name && upd > 0 && strcmp(p1, last_p1) != 0) {
             if (jsonl) { fputs("{\"type\":\"partial\",\"pass1\":", stdout); print_json_escaped(p1); fputs("}\n", stdout); fflush(stdout); }
             else { printf("\r\x1b[2K[P1] %s", p1); fflush(stdout); }
             snprintf(last_p1, sizeof(last_p1), "%s", p1);
         }
 
-        bool ep_eos = false;
-        if (use_ep && speech_chunks >= 8) {
+        bool ep_pause = false, ep_eos = false;
+        if (use_ep && speech_chunks >= 6 && silent_chunks >= 2) {
             float ep[4]; conch_ep_probs(c, ep);
-            if ((ep[2] + ep[3]) > 0.65f && ep[0] < 0.25f && rms < start_thr) ep_eos = true;
+            if ((ep[2] + ep[3]) > 0.70f && ep[0] < 0.20f && rms < start_thr) {
+                ep_pause = (silent_chunks == 3);
+                if (speech_chunks >= 10 && silent_chunks >= 5 && (ep[2] + ep[3]) > 0.75f && ep[0] < 0.15f) {
+                    ep_eos = true;
+                }
+            }
+        }
+        if (word_stream && (silent_chunks == 4 || ep_pause) && conch_has_uncommitted(c)) {
+            conch_pause_burst(c);
         }
 
         if (silent_chunks >= silence_needed || ep_eos) {
-            if (!jsonl) fputs("\r\x1b[2K", stdout);
+            if (!word_stream && !jsonl) fputs("\r\x1b[2K", stdout);
             if (speech_chunks >= 3) {
                 conch_result_t res; conch_flush(c, &res);
                 if (enroll_name) {
                     int rc = save_enrollment(&res, enroll_name, speaker_db, jsonl);
                     conch_result_free(&res); return rc;
                 }
-                if (res.final_text[0]) print_result(&res, (double)(speech_chunks + silent_chunks) * 0.060, now_sec() - utt_t0, jsonl);
+                if (!word_stream && res.final_text[0]) print_result(&res, (double)(speech_chunks + silent_chunks) * 0.060, now_sec() - utt_t0, jsonl);
                 conch_result_free(&res);
             }
             conch_reset(c);
@@ -299,9 +357,9 @@ static int run_stdin(conch_t* c, bool use_vad, int silence_ms, float vad_rms, fl
 
     if (in_speech && speech_chunks >= 3) {
         conch_result_t res; conch_flush(c, &res);
-        if (!jsonl) fputs("\r\x1b[2K", stdout);
+        if (!word_stream && !jsonl) fputs("\r\x1b[2K", stdout);
         if (enroll_name) { int rc = save_enrollment(&res, enroll_name, speaker_db, jsonl); conch_result_free(&res); return rc; }
-        if (res.final_text[0]) print_result(&res, 0.0, now_sec() - utt_t0, jsonl);
+        if (!word_stream && res.final_text[0]) print_result(&res, 0.0, now_sec() - utt_t0, jsonl);
         conch_result_free(&res);
     }
     return 0;
@@ -318,6 +376,13 @@ static void usage(const char* argv0) {
         "  --no-pass2-live                  Defer Pass-2 until flush (fast burst)\n"
         "  --domain <id>                    Override domain_id\n"
         "  --prior-w <float>                Pass-2 HAT prior weight (default: 0.26)\n"
+        "  --prior-w-pass1 <float>          Pass-1 HAT prior weight (-1=auto 0.26 in short)\n"
+        "  --ac-weight <float>              Acoustic rescorer weight (default: 1.0)\n"
+        "  --lm-weight <float>              Conformer LM rescorer weight (default: 0.15)\n"
+        "  --words                          Emit single word per line, lowest latency (flushed)\n"
+        "  --word-pass 1|2                  --words engine pass: 1=Pass-1 (~60ms, default), 2=Pass-2 (900ms)\n"
+        "  --word-lookahead <0..15>         Lookahead frames before word commit (default: 1 for p1, 15 for p2)\n"
+        "  --words-lm                       Also run 50MB Conformer LM live during --words\n"
         "  --no-rescore                     Disable acoustic/LM rescoring\n"
         "  --spoken-punct                   Convert {period}/{comma}/... macros\n"
         "  --ep                             Enable Unified Endpointer\n"
@@ -352,6 +417,7 @@ int main(int argc, char** argv) {
 
     const char* wav_path = NULL, *enroll_name = NULL, *delete_speaker = NULL;
     bool use_stdin = false, stream_sim = false, run_pass2_live = true, use_vad = true, jsonl = false, list_speakers = false;
+    bool has_chunk_t = false, has_casc_chunk_t = false;
     int chunk_ms = 60, silence_ms = 750;
     float vad_rms = 0.0f, mic_gain = 0.0f;
 
@@ -371,11 +437,18 @@ int main(int argc, char** argv) {
         else if (strcmp(a, "--vocab") == 0 && i + 1 < argc) cfg.vocab_path = argv[++i];
         else if (strcmp(a, "--enhancer") == 0) cfg.use_enhancer = 1;
         else if (strcmp(a, "--no-enhancer") == 0) cfg.use_enhancer = 0;
-        else if (strcmp(a, "--chunk-t") == 0 && i + 1 < argc) cfg.enc1_chunk_t = atoi(argv[++i]);
-        else if (strcmp(a, "--casc-chunk-t") == 0 && i + 1 < argc) cfg.casc_chunk_t = atoi(argv[++i]);
+        else if (strcmp(a, "--chunk-t") == 0 && i + 1 < argc) { cfg.enc1_chunk_t = atoi(argv[++i]); has_chunk_t = true; }
+        else if (strcmp(a, "--casc-chunk-t") == 0 && i + 1 < argc) { cfg.casc_chunk_t = atoi(argv[++i]); has_casc_chunk_t = true; }
         else if (strcmp(a, "--no-pass2-live") == 0) run_pass2_live = false;
         else if (strcmp(a, "--domain") == 0 && i + 1 < argc) cfg.domain_id = atoi(argv[++i]);
         else if (strcmp(a, "--prior-w") == 0 && i + 1 < argc) cfg.prior_w_pass2 = (float)atof(argv[++i]);
+        else if (strcmp(a, "--prior-w-pass1") == 0 && i + 1 < argc) cfg.prior_w_pass1 = (float)atof(argv[++i]);
+        else if (strcmp(a, "--ac-weight") == 0 && i + 1 < argc) cfg.ac_weight = (float)atof(argv[++i]);
+        else if (strcmp(a, "--lm-weight") == 0 && i + 1 < argc) cfg.lm_weight = (float)atof(argv[++i]);
+        else if (strcmp(a, "--words") == 0) cfg.word_stream = true;
+        else if (strcmp(a, "--word-pass") == 0 && i + 1 < argc) cfg.word_pass = atoi(argv[++i]);
+        else if (strcmp(a, "--words-lm") == 0) cfg.word_lm_rescore = true;
+        else if (strcmp(a, "--word-lookahead") == 0 && i + 1 < argc) cfg.word_lookahead = atoi(argv[++i]);
         else if (strcmp(a, "--no-rescore") == 0) cfg.use_rescore = false;
         else if (strcmp(a, "--spoken-punct") == 0) cfg.spoken_punct = true;
         else if (strcmp(a, "--ep") == 0) cfg.use_ep = true;
@@ -434,10 +507,20 @@ int main(int argc, char** argv) {
     }
 
     if (!model_dir || (!wav_path && !use_stdin)) { usage(argv[0]); return 2; }
+    word_emit_ctx_t wctx = { .jsonl = jsonl };
+    if (cfg.word_stream) {
+        setvbuf(stdout, NULL, _IOLBF, 0);
+        if (cfg.word_pass <= 0) cfg.word_pass = 1;
+        run_pass2_live = (cfg.word_pass == 2);
+        if (!has_chunk_t) cfg.enc1_chunk_t = 1;
+        if (!has_casc_chunk_t) cfg.casc_chunk_t = 4;
+        cfg.word_cb = on_word_emit;
+        cfg.word_ctx = &wctx;
+    }
     conch_t* c = conch_create(&cfg);
     if (!c) return 1;
-    int rc = wav_path ? run_wav(c, wav_path, stream_sim, chunk_ms, run_pass2_live, jsonl, enroll_name, cfg.speaker_db_path)
-                      : run_stdin(c, use_vad, silence_ms, vad_rms, mic_gain, run_pass2_live, cfg.use_ep, jsonl, enroll_name, cfg.speaker_db_path);
+    int rc = wav_path ? run_wav(c, wav_path, stream_sim, chunk_ms, run_pass2_live, cfg.word_stream, jsonl, enroll_name, cfg.speaker_db_path)
+                      : run_stdin(c, use_vad, silence_ms, vad_rms, mic_gain, run_pass2_live, cfg.use_ep, cfg.word_stream, jsonl, enroll_name, cfg.speaker_db_path);
     conch_destroy(c);
     return rc;
 }

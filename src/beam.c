@@ -20,7 +20,7 @@ static void intern_clear(conch_beam_t* b) {
     memset(b->intern_ht, 0xff, (size_t)(b->intern_mask + 1) * sizeof(int32_t));
 }
 
-static int32_t intern_seq(conch_beam_t* b, int32_t parent, int32_t tok) {
+static int32_t intern_seq_f(conch_beam_t* b, int32_t parent, int32_t tok, int32_t frame) {
     uint32_t mask = (uint32_t)b->intern_mask;
     uint32_t idx = (uint32_t)hash_pair(parent, tok) & mask;
     while (b->intern_ht[idx] >= 0) {
@@ -49,13 +49,14 @@ static int32_t intern_seq(conch_beam_t* b, int32_t parent, int32_t tok) {
                 while (b->intern_ht[slot] >= 0) slot = (slot + 1U) & (uint32_t)b->intern_mask;
                 b->intern_ht[slot] = i;
             }
-            return intern_seq(b, parent, tok);
+            return intern_seq_f(b, parent, tok, frame);
         }
     }
     int32_t nid = b->node_count++;
     b->nodes[nid].parent = parent;
     b->nodes[nid].tok = tok;
     b->nodes[nid].len = (parent >= 0) ? (b->nodes[parent].len + 1) : 0;
+    b->nodes[nid].frame = frame;
     b->intern_ht[idx] = nid;
     return nid;
 }
@@ -64,33 +65,39 @@ static int compact_pool(conch_beam_t* b) {
     if (b->node_count < 4096) return 0;
 
     int32_t* tmp_seqs[CONCH_BEAM_MAX_K];
+    int32_t* tmp_frms[CONCH_BEAM_MAX_K];
     int tmp_lens[CONCH_BEAM_MAX_K];
     for (int i = 0; i < b->n_hyps; i++) {
         int len = b->nodes[b->hyps[i].node_id].len;
         tmp_lens[i] = len;
         tmp_seqs[i] = len > 0 ? (int32_t*)malloc((size_t)len * sizeof(int32_t)) : NULL;
-        if (len > 0 && !tmp_seqs[i]) {
-            for (int j = 0; j < i; j++) free(tmp_seqs[j]);
+        tmp_frms[i] = len > 0 ? (int32_t*)malloc((size_t)len * sizeof(int32_t)) : NULL;
+        if (len > 0 && (!tmp_seqs[i] || !tmp_frms[i])) {
+            free(tmp_seqs[i]); free(tmp_frms[i]);
+            for (int j = 0; j < i; j++) { free(tmp_seqs[j]); free(tmp_frms[j]); }
             return -1;
         }
         int32_t cur = b->hyps[i].node_id;
         for (int p = len - 1; p >= 0; p--) {
             tmp_seqs[i][p] = b->nodes[cur].tok;
+            tmp_frms[i][p] = b->nodes[cur].frame;
             cur = b->nodes[cur].parent;
         }
     }
 
     b->node_count = 1;
-    b->nodes[0] = (beam_node_t){ .parent = -1, .tok = 0, .len = 0 };
+    b->nodes[0] = (beam_node_t){ .parent = -1, .tok = 0, .len = 0, .frame = -1 };
     intern_clear(b);
 
     for (int i = 0; i < b->n_hyps; i++) {
         int32_t nid = 0;
         for (int p = 0; p < tmp_lens[i]; p++) {
-            nid = intern_seq(b, nid, tmp_seqs[i][p]);
+            nid = intern_seq_f(b, nid, tmp_seqs[i][p], tmp_frms[i][p]);
+            if (nid < 0) nid = 0;
         }
         b->hyps[i].node_id = nid;
         free(tmp_seqs[i]);
+        free(tmp_frms[i]);
     }
     return 0;
 }
@@ -154,7 +161,8 @@ void conch_beam_free(conch_beam_t* b) {
 
 void conch_beam_reset(conch_beam_t* b) {
     b->node_count = 1;
-    b->nodes[0] = (beam_node_t){ .parent = -1, .tok = 0, .len = 0 };
+    b->nodes[0] = (beam_node_t){ .parent = -1, .tok = 0, .len = 0, .frame = -1 };
+    b->frame_idx = 0;
     intern_clear(b);
     b->n_hyps = 1;
     b->hyps[0] = (beam_hyp_t){
@@ -380,7 +388,7 @@ int conch_beam_step_frames(conch_beam_t* b, const float* enc_frames, int n_frame
 
                 for (int j = 0; j < n_top; j++) {
                     if (topk[j].score < nb_cutoff) continue;
-                    int32_t nnid = intern_seq(b, h.node_id, topk[j].tok);
+                    int32_t nnid = intern_seq_f(b, h.node_id, topk[j].tok, b->frame_idx);
                     if (nnid < 0) return -1;
                     beam_hyp_t nh = {
                         .node_id = nnid,
@@ -407,12 +415,19 @@ int conch_beam_step_frames(conch_beam_t* b, const float* enc_frames, int n_frame
             if (kept > 0) b->n_hyps = kept;
         }
         if (compact_pool(b) != 0) return -1;
+        b->frame_idx++;
     }
     return 0;
 }
 
-int conch_beam_get_tokens(const conch_beam_t* b, int hyp_idx, int32_t* out_ids, int max_ids) {
-    if (hyp_idx < 0 || hyp_idx >= b->n_hyps) return 0;
+int conch_beam_node_len(const conch_beam_t* b, int hyp_idx) {
+    if (!b || hyp_idx < 0 || hyp_idx >= b->n_hyps) return 0;
+    return b->nodes[b->hyps[hyp_idx].node_id].len;
+}
+
+int conch_beam_get_tokens_timed(const conch_beam_t* b, int hyp_idx,
+                                int32_t* out_ids, int32_t* out_frames, int max_ids) {
+    if (!b || hyp_idx < 0 || hyp_idx >= b->n_hyps) return 0;
     int32_t nid = b->hyps[hyp_idx].node_id;
     int len = b->nodes[nid].len;
     if (len > max_ids) len = max_ids;
@@ -420,10 +435,73 @@ int conch_beam_get_tokens(const conch_beam_t* b, int hyp_idx, int32_t* out_ids, 
     int32_t cur = nid;
     while (skip-- > 0) cur = b->nodes[cur].parent;
     for (int p = len - 1; p >= 0; p--) {
-        out_ids[p] = b->nodes[cur].tok;
+        if (out_ids) out_ids[p] = b->nodes[cur].tok;
+        if (out_frames) out_frames[p] = b->nodes[cur].frame;
         cur = b->nodes[cur].parent;
     }
     return len;
+}
+
+int conch_beam_get_tokens(const conch_beam_t* b, int hyp_idx, int32_t* out_ids, int max_ids) {
+    return conch_beam_get_tokens_timed(b, hyp_idx, out_ids, NULL, max_ids);
+}
+
+int conch_beam_save(const conch_beam_t* b, conch_beam_snap_t* snap) {
+    if (!b || !snap) return -1;
+    if (snap->node_cap < b->node_count) {
+        beam_node_t* nn = (beam_node_t*)realloc(snap->nodes, (size_t)b->node_cap * sizeof(beam_node_t));
+        if (!nn) return -1;
+        snap->nodes = nn;
+        snap->node_cap = b->node_cap;
+    }
+    int ht_sz = b->intern_mask + 1;
+    if (snap->intern_cap < ht_sz) {
+        int32_t* nht = (int32_t*)realloc(snap->intern_ht, (size_t)ht_sz * sizeof(int32_t));
+        if (!nht) return -1;
+        snap->intern_ht = nht;
+        snap->intern_cap = ht_sz;
+    }
+    memcpy(snap->nodes, b->nodes, (size_t)b->node_count * sizeof(beam_node_t));
+    memcpy(snap->intern_ht, b->intern_ht, (size_t)ht_sz * sizeof(int32_t));
+    snap->node_count = b->node_count;
+    snap->intern_mask = b->intern_mask;
+    memcpy(snap->hyps, b->hyps, sizeof(snap->hyps));
+    snap->n_hyps = b->n_hyps;
+    snap->frame_idx = b->frame_idx;
+    return 0;
+}
+
+int conch_beam_restore(conch_beam_t* b, const conch_beam_snap_t* snap) {
+    if (!b || !snap || !snap->nodes) return -1;
+    if (b->node_cap < snap->node_count) {
+        beam_node_t* nn = (beam_node_t*)realloc(b->nodes, (size_t)snap->node_cap * sizeof(beam_node_t));
+        if (!nn) return -1;
+        b->nodes = nn;
+        b->node_cap = snap->node_cap;
+    }
+    memcpy(b->nodes, snap->nodes, (size_t)snap->node_count * sizeof(beam_node_t));
+    b->node_count = snap->node_count;
+    memcpy(b->hyps, snap->hyps, sizeof(b->hyps));
+    b->n_hyps = snap->n_hyps;
+    b->frame_idx = snap->frame_idx;
+    if (b->intern_mask == snap->intern_mask) {
+        memcpy(b->intern_ht, snap->intern_ht, (size_t)(b->intern_mask + 1) * sizeof(int32_t));
+    } else {
+        intern_clear(b);
+        for (int i = 1; i < b->node_count; i++) {
+            uint32_t slot = (uint32_t)hash_pair(b->nodes[i].parent, b->nodes[i].tok) & (uint32_t)b->intern_mask;
+            while (b->intern_ht[slot] >= 0) slot = (slot + 1U) & (uint32_t)b->intern_mask;
+            b->intern_ht[slot] = i;
+        }
+    }
+    return 0;
+}
+
+void conch_beam_snap_free(conch_beam_snap_t* snap) {
+    if (!snap) return;
+    free(snap->nodes);
+    free(snap->intern_ht);
+    memset(snap, 0, sizeof(*snap));
 }
 
 void conch_beam_best_state(const conch_beam_t* b, int32_t* out_curr, int32_t* out_prev) {

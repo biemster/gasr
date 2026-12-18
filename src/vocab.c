@@ -146,3 +146,97 @@ size_t conch_vocab_decode(const conch_vocab_t* v,
     out[w] = '\0';
     return w;
 }
+
+bool conch_vocab_is_special(const conch_vocab_t* v, int32_t id) {
+    if (id <= 4) return true;
+    const char* s = conch_vocab_sym(v, id);
+    size_t len = strlen(s);
+    return len == 0 || is_special_tag(s, len);
+}
+
+bool conch_vocab_is_spoken_punct(const conch_vocab_t* v, int32_t id) {
+    return lookup_punct(conch_vocab_sym(v, id)) != NULL;
+}
+
+bool conch_vocab_is_word_start(const conch_vocab_t* v, int32_t id, bool spoken_punct) {
+    if (conch_vocab_is_special(v, id)) return false;
+    const char* s = conch_vocab_sym(v, id);
+    if (spoken_punct && lookup_punct(s) != NULL) return false;
+    return (uint8_t)s[0] == 0xe2 && (uint8_t)s[1] == 0x96 && (uint8_t)s[2] == 0x81;
+}
+
+int conch_vocab_segment_words(const conch_vocab_t* v,
+                              const int32_t* ids,
+                              const int32_t* frames,
+                              int n_ids,
+                              bool spoken_punct,
+                              bool is_flush,
+                              conch_word_t* out_words,
+                              int max_words) {
+    if (!v || !ids || !out_words || max_words <= 0) return 0;
+    int nw = 0;
+    for (int i = 0; i < n_ids; i++) {
+        int32_t id = ids[i];
+        if (conch_vocab_is_special(v, id)) continue;
+        const char* sym = conch_vocab_sym(v, id);
+        const char* pm = spoken_punct ? lookup_punct(sym) : NULL;
+        int32_t frm = frames ? frames[i] : 0;
+
+        if (pm != NULL) {
+            if (strcmp(pm, "\n") == 0 || strcmp(pm, "\n\n") == 0) continue;
+            const char* p = pm;
+            while (*p && isspace((unsigned char)*p)) p++;
+            if (!*p) continue;
+            if (nw == 0 || isspace((unsigned char)pm[0])) {
+                if (nw > 0 && out_words[nw - 1].text[0] == '\0') nw--;
+                else if (nw > 0) out_words[nw - 1].complete = true;
+                if (nw >= max_words) break;
+                memset(&out_words[nw], 0, sizeof(conch_word_t));
+                out_words[nw].start_tok = i;
+                out_words[nw].end_tok = i;
+                out_words[nw].start_frame = frm;
+                out_words[nw].end_frame = frm;
+                snprintf(out_words[nw].text, sizeof(out_words[nw].text), "%s", p);
+                nw++;
+            } else {
+                conch_word_t* cw = &out_words[nw - 1];
+                size_t nl = append_piece(cw->text, strlen(cw->text), sizeof(cw->text), pm, false);
+                cw->text[nl] = '\0';
+                while (nl > 0 && isspace((unsigned char)cw->text[nl - 1])) cw->text[--nl] = '\0';
+                cw->end_tok = i;
+                cw->end_frame = frm;
+            }
+            continue;
+        }
+
+        bool starts_new = ((uint8_t)sym[0] == 0xe2 && (uint8_t)sym[1] == 0x96 && (uint8_t)sym[2] == 0x81);
+        if (starts_new || nw == 0) {
+            if (nw > 0 && out_words[nw - 1].text[0] == '\0') nw--;
+            else if (nw > 0) out_words[nw - 1].complete = true;
+            if (nw >= max_words) break;
+            memset(&out_words[nw], 0, sizeof(conch_word_t));
+            out_words[nw].start_tok = i;
+            out_words[nw].end_tok = i;
+            out_words[nw].start_frame = frm;
+            out_words[nw].end_frame = frm;
+            const char* src = starts_new ? (sym + 3) : sym;
+            size_t nl = append_piece(out_words[nw].text, 0, sizeof(out_words[nw].text), src, true);
+            out_words[nw].text[nl] = '\0';
+            size_t st = 0;
+            while (st < nl && isspace((unsigned char)out_words[nw].text[st])) st++;
+            if (st > 0) { memmove(out_words[nw].text, out_words[nw].text + st, nl - st + 1); nl -= st; }
+            while (nl > 0 && isspace((unsigned char)out_words[nw].text[nl - 1])) out_words[nw].text[--nl] = '\0';
+            nw++;
+        } else {
+            conch_word_t* cw = &out_words[nw - 1];
+            size_t nl = append_piece(cw->text, strlen(cw->text), sizeof(cw->text), sym, true);
+            cw->text[nl] = '\0';
+            while (nl > 0 && isspace((unsigned char)cw->text[nl - 1])) cw->text[--nl] = '\0';
+            cw->end_tok = i;
+            cw->end_frame = frm;
+        }
+    }
+    while (nw > 0 && out_words[nw - 1].text[0] == '\0') nw--;
+    if (nw > 0 && is_flush) out_words[nw - 1].complete = true;
+    return nw;
+}

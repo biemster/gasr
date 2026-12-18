@@ -26,6 +26,7 @@ typedef struct {
     int32_t parent;
     int32_t tok;
     int32_t len;
+    int32_t frame;
 } beam_node_t;
 
 typedef struct {
@@ -70,7 +71,20 @@ typedef struct {
     pred_cache_slot_t cache[CONCH_PRED_SLOTS];
     float* prior_slab;
     uint32_t cache_clock;
+    int32_t frame_idx;
 } conch_beam_t;
+
+typedef struct {
+    beam_node_t* nodes;
+    int node_count;
+    int node_cap;
+    int32_t* intern_ht;
+    int intern_cap;
+    int intern_mask;
+    beam_hyp_t hyps[CONCH_BEAM_MAX_K];
+    int n_hyps;
+    int32_t frame_idx;
+} conch_beam_snap_t;
 
 int conch_beam_init(conch_beam_t* b,
                     int beam_size,
@@ -90,7 +104,14 @@ void conch_beam_set_joint_batch(conch_beam_t* b, conch_joint_batch_fn fn);
 int conch_beam_step_frames(conch_beam_t* b, const float* enc_frames, int n_frames);
 
 /* Copies tokens of hypothesis idx (0 = best) into out_ids. Returns token length. */
+int conch_beam_node_len(const conch_beam_t* b, int hyp_idx);
 int conch_beam_get_tokens(const conch_beam_t* b, int hyp_idx, int32_t* out_ids, int max_ids);
+int conch_beam_get_tokens_timed(const conch_beam_t* b, int hyp_idx,
+                                int32_t* out_ids, int32_t* out_frames, int max_ids);
 void conch_beam_best_state(const conch_beam_t* b, int32_t* out_curr, int32_t* out_prev);
+
+int conch_beam_save(const conch_beam_t* b, conch_beam_snap_t* snap);
+int conch_beam_restore(conch_beam_t* b, const conch_beam_snap_t* snap);
+void conch_beam_snap_free(conch_beam_snap_t* snap);
 
 #endif

@@ -30,4 +30,25 @@ size_t conch_vocab_decode(const conch_vocab_t* v,
                           char* out,
                           size_t out_cap);
 
+typedef struct {
+    char text[128];
+    int32_t start_tok;
+    int32_t end_tok;
+    int32_t start_frame;
+    int32_t end_frame;
+    bool complete;
+} conch_word_t;
+
+bool conch_vocab_is_special(const conch_vocab_t* v, int32_t id);
+bool conch_vocab_is_spoken_punct(const conch_vocab_t* v, int32_t id);
+bool conch_vocab_is_word_start(const conch_vocab_t* v, int32_t id, bool spoken_punct);
+int conch_vocab_segment_words(const conch_vocab_t* v,
+                              const int32_t* ids,
+                              const int32_t* frames,
+                              int n_ids,
+                              bool spoken_punct,
+                              bool is_flush,
+                              conch_word_t* out_words,
+                              int max_words);
+
 #endif

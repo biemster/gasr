@@ -1403,6 +1403,7 @@ def main():
     graphs.append(compile_graph("prior2", os.path.join(e2e, "large-joint_prior_1.tflite")))
 
     for name, rel, dyn in [
+        ("prior1", os.path.join(e2e, "large-joint_prior.tflite"), False),
         ("joint_aux", os.path.join(e2e, "large-joint_aux.tflite"), False),
         ("rescore_ac", os.path.join(e2e, "large-rank_candidates_acoustic.tflite"), True),
         ("rescore_lm", os.path.join(e2e, "large-rank_candidates.tflite"), False),

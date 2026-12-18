@@ -38,6 +38,10 @@ Lightweight, standalone streaming ASR engine in C11 for the SODA `en_us` (`conch
    # Continuous live mic stream via PipeWire/PulseAudio
    parec --format=s16le --rate=16000 --channels=1 --latency-msec=60 \
      | ./gasr ./models --stdin --vad --no-pass2-live --casc-chunk-t 4 --jsonl
+
+   # Lowest-latency single-word-per-line streaming over a non-PTY pipe (flushed per word)
+   parec --format=s16le --rate=16000 --channels=1 --latency-msec=60 \
+     | ./gasr ./models --stdin --words --mode natcon --words --prior-w-pass1 0.26
    ```
 
 ---
@@ -112,7 +116,14 @@ gasr <model_dir_or_bin> (--wav <file.wav> | --stdin) [options]
 | `--casc-chunk-t 1\|2\|4\|8` | `--chunk-t` | Pass-2 Cascaded Conformer chunk size. Pair `--chunk-t 1 --casc-chunk-t 4 --no-pass2-live` for instant Pass-1 partials and fast utterance-end Pass-2 bursts. |
 | `--no-pass2-live` | off | Defer Pass-2 Cascaded Conformer + beam search until utterance flush instead of running concurrently during speech. |
 | `--prior-w <float>` | `0.26` | Pass-2 HAT Internal Language Model (`joint_prior_1`) subtraction weight. |
-| `--no-rescore` | off | Disable `rank_candidates_acoustic` (LAS acoustic rescorer) and `rank_candidates` (Conformer LM rescorer) at flush. |
+| `--prior-w-pass1 <float>` | auto (`-1`) | Pass-1 ILM (`joint_prior`) subtraction weight (`-1` auto-enables `0.26` in `short` mode). |
+| `--ac-weight <float>` | `1.0` | `rank_candidates_acoustic` LAS rescorer weight. |
+| `--lm-weight <float>` | `0.15` | `rank_candidates` 8-layer Conformer LM rescorer weight (SODA short config uses `0.4324`). |
+| `--words` | off | Lowest-latency single-word-per-line output with `fflush(stdout)` per word (defaults to `--word-pass 1`, `~60–120 ms` latency, ~5× RT). |
+| `--word-pass 1\|2` | `1` (in `--words`) | `1`: causal Pass-1 (`B=4` + `prior1` ILM, zero `casc` overhead, lowest latency). `2`: full Pass-2 (`900 ms` lookahead + `prior2`, `~3.5× RT`; flush rescoring runs at utterance end). |
+| `--word-lookahead <0..15>` | auto (`1` p1 / `15` p2) | Extra `60 ms` lookahead frames after a word completes before committing (`0` = minimum latency). |
+| `--words-lm` | off | Also run the 50 MB 8-layer Conformer LM (`rank_candidates`) live mid-stream during `--words` (higher CPU; off by default). |
+| `--no-rescore` | off | Disable `rank_candidates_acoustic` (LAS acoustic rescorer) and `rank_candidates` (Conformer LM rescorer). |
 | `--spoken-punct` | off | Convert spoken punctuation macros (`▁{period}`, `▁{comma}`, `▁{question-mark}`, etc.) to `.`, `,`, `?`, etc. |
 | `--threads <N>` | `1` | Worker threads (`1..8`) for large matrix multiplications (`encoder`, `cascaded_encoder`, batched `joint`, and Conformer LM rescorer). `1` spawns zero worker threads; `2` or `4` parallelizes across cores on multi-core hosts. |
 

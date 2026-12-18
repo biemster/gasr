@@ -5,6 +5,7 @@
 #include "engine.h"
 #include "vocab.h"
 
+#include <ctype.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -171,6 +172,26 @@ struct conch {
 
     float* scratch_mm_mel40;
     int mm_mel_cap;
+
+    void* snap_casc_state;
+    size_t snap_casc_state_bytes;
+    float* snap_casc_pend;
+    conch_beam_snap_t snap_beam2;
+
+    char** committed_words;
+    int32_t* committed_frames;
+    int n_committed;
+    int cap_committed;
+
+    int32_t p1_last_node_len;
+    int p1_blank_run;
+    int32_t p2_last_node_len;
+    int p2_blank_run;
+    int last_eval_ef1_rows;
+    int last_eval_casc_rows;
+    int last_burst_p1_nw;
+    int p1_frames;
+    bool has_uncommitted_tail;
 };
 
 static void on_diar_snap(void* ctx, const float emb256[256]) {
@@ -208,7 +229,8 @@ conch_config_t conch_config_default(const char* model_dir) {
         .model_dir = model_dir, .vocab_path = NULL, .mode = CONCH_MODE_CONTINUOUS,
         .domain_id = 0, .enc1_chunk_t = 1, .casc_chunk_t = 0, .enc_threads = 1,
         .use_enhancer = -1, .use_rescore = true, .use_ep = false, .spoken_punct = false,
-        .prior_w_pass2 = 0.26f, .ac_weight = 1.0f, .lm_weight = 0.15f,
+        .prior_w_pass1 = -1.0f, .prior_w_pass2 = 0.26f, .ac_weight = 1.0f, .lm_weight = 0.15f,
+        .word_stream = false, .word_pass = 0, .word_lm_rescore = false, .word_lookahead = -1, .word_cb = NULL, .word_ctx = NULL,
         .use_voice_match = false, .enroll_only = false, .speaker_db_path = "speakers.db",
         .target_speaker = NULL, .vm_thresh = 0.50f,
         .use_langid = false, .use_diarize = false, .use_scd = false, .use_magic_mic = false,
@@ -274,13 +296,34 @@ conch_t* conch_create(const conch_config_t* cfg) {
         }
     }
 
-    if (conch_beam_init(&c->beam1, 4, 5.0f, 6, 0.0f, c->eng, conch_engine_dec1, NULL, conch_engine_joint1) != 0) goto fail;
+    if (c->cfg.word_pass <= 0) c->cfg.word_pass = 1;
+    if (c->cfg.word_lookahead < 0) c->cfg.word_lookahead = (c->cfg.word_pass == 2) ? LOOKAHEAD_FRAMES : 1;
+    if (c->cfg.word_lookahead > LOOKAHEAD_FRAMES) c->cfg.word_lookahead = LOOKAHEAD_FRAMES;
+    float pw1 = c->cfg.prior_w_pass1;
+    if (pw1 < 0.0f) pw1 = (c->cfg.mode == CONCH_MODE_SHORT && conch_engine_has_prior1(c->eng)) ? 0.26f : 0.0f;
+    if (pw1 > 0.0f && !conch_engine_has_prior1(c->eng)) {
+        fprintf(stderr, "conch: warning: prior1 not in binary; Pass-1 prior disabled (re-run export_conch.py)\n");
+        pw1 = 0.0f;
+    }
+
+    if (conch_beam_init(&c->beam1, 4, 5.0f, 6, pw1, c->eng, conch_engine_dec1,
+                        conch_engine_has_prior1(c->eng) ? conch_engine_prior1 : NULL,
+                        conch_engine_joint1) != 0) goto fail;
     if (conch_beam_init(&c->beam2, 9, 7.0f, 8, c->cfg.prior_w_pass2, c->eng, conch_engine_dec2, conch_engine_prior2, conch_engine_joint2) != 0) goto fail;
     bool jlog = conch_engine_joint_returns_log(c->eng);
     conch_beam_set_log_joint(&c->beam1, jlog);
     conch_beam_set_log_joint(&c->beam2, jlog);
     conch_beam_set_joint_batch(&c->beam1, conch_engine_joint1_batch);
     conch_beam_set_joint_batch(&c->beam2, conch_engine_joint2_batch);
+
+    if (c->cfg.word_stream && c->cfg.word_pass == 2) {
+        c->snap_casc_state_bytes = conch_engine_casc_state_bytes(c->eng);
+        if (c->snap_casc_state_bytes > 0) {
+            c->snap_casc_state = malloc(c->snap_casc_state_bytes);
+            c->snap_casc_pend = (float*)malloc(32 * 384 * sizeof(float));
+            if (!c->snap_casc_state || !c->snap_casc_pend) goto fail;
+        }
+    }
 
     c->ef1_hist.dim = 384; c->casc_frames.dim = 384; c->diar_snaps.dim = CONCH_SPK_DIM;
     if (ensure_scratch(c, 256) != 0) goto fail;
@@ -291,8 +334,35 @@ fail:
     return NULL;
 }
 
+static void clear_committed_words(conch_t* c) {
+    for (int i = 0; i < c->n_committed; i++) free(c->committed_words[i]);
+    c->n_committed = 0;
+}
+
+static int push_committed_word(conch_t* c, const char* w, int32_t end_frame) {
+    if (c->n_committed >= c->cap_committed) {
+        int ncap = c->cap_committed ? c->cap_committed * 2 : 64;
+        char** nw = (char**)realloc(c->committed_words, (size_t)ncap * sizeof(char*));
+        if (!nw) return -1;
+        c->committed_words = nw;
+        int32_t* nf = (int32_t*)realloc(c->committed_frames, (size_t)ncap * sizeof(int32_t));
+        if (!nf) return -1;
+        c->committed_frames = nf;
+        c->cap_committed = ncap;
+    }
+    c->committed_words[c->n_committed] = strdup(w);
+    if (!c->committed_words[c->n_committed]) return -1;
+    c->committed_frames[c->n_committed] = end_frame;
+    c->n_committed++;
+    return 0;
+}
+
 void conch_destroy(conch_t* c) {
     if (!c) return;
+    clear_committed_words(c);
+    free(c->committed_words); free(c->committed_frames);
+    free(c->snap_casc_state); free(c->snap_casc_pend);
+    conch_beam_snap_free(&c->snap_beam2);
     conch_beam_free(&c->beam1); conch_beam_free(&c->beam2);
     conch_engine_destroy(c->eng);
     conch_vocab_free(&c->vocab);
@@ -309,9 +379,12 @@ void conch_reset(conch_t* c) {
     if (c->has_mm_dsp) conch_mm_dsp_reset(&c->mm_dsp);
     conch_engine_reset(c->eng);
     conch_beam_reset(&c->beam1); conch_beam_reset(&c->beam2);
+    clear_committed_words(c);
     c->pass2_ran_live = false; c->casc_seen = 0;
     c->ef1_hist.rows = 0; c->casc_frames.rows = 0; c->diar_snaps.rows = 0;
     c->has_aux = false; c->has_vm_emb = false; c->lid_peak_rms = 0.0f;
+    c->p1_last_node_len = 0; c->p1_blank_run = 0; c->p2_last_node_len = 0; c->p2_blank_run = 0;
+    c->last_eval_ef1_rows = 0; c->last_eval_casc_rows = 0; c->last_burst_p1_nw = 0; c->p1_frames = 0; c->has_uncommitted_tail = false;
     memset(c->vm_emb, 0, sizeof(c->vm_emb));
     c->ep_probs[0] = 0.0f; c->ep_probs[1] = 1.0f; c->ep_probs[2] = 0.0f; c->ep_probs[3] = 0.0f;
 }
@@ -325,7 +398,12 @@ static int consume_cascaded(conch_t* c, const float* cf, int n_cf) {
     }
     if (n_cf <= 0) return 0;
     if (fmat_append(&c->casc_frames, cf, n_cf) != 0) return -1;
-    return conch_beam_step_frames(&c->beam2, cf, n_cf);
+    int prev_l = conch_beam_node_len(&c->beam2, 0);
+    int rc = conch_beam_step_frames(&c->beam2, cf, n_cf);
+    int cur_l = conch_beam_node_len(&c->beam2, 0);
+    if (cur_l > prev_l) { c->p2_last_node_len = cur_l; c->p2_blank_run = 0; }
+    else { c->p2_blank_run += n_cf; }
+    return rc;
 }
 
 static int decode_best(const conch_beam_t* b, const conch_vocab_t* v, bool punct, char* out, size_t cap) {
@@ -333,6 +411,266 @@ static int decode_best(const conch_beam_t* b, const conch_vocab_t* v, bool punct
     int32_t ids[2048];
     int n = conch_beam_get_tokens(b, 0, ids, 2048);
     conch_vocab_decode(v, ids, n, false, punct, out, cap);
+    return 0;
+}
+
+static void norm_word_append(const char* in, char* out, int* pos, int cap) {
+    for (const char* p = in; *p && *pos + 1 < cap; p++) {
+        unsigned char uc = (unsigned char)*p;
+        if (isalnum(uc) || uc == '\'' || uc == '-') {
+            out[(*pos)++] = (char)tolower(uc);
+        } else if (uc >= 0x80) {
+            out[(*pos)++] = (char)uc;
+        }
+    }
+    out[*pos] = '\0';
+}
+
+static int edit_dist_str(const char* a, int la, const char* b, int lb) {
+    if (la <= 0) return lb > 0 ? lb : 0;
+    if (lb <= 0) return la;
+    if (la > 120) { a += (la - 120); la = 120; }
+    if (lb > 120) { b += (lb - 120); lb = 120; }
+    int dp0[121] = {0}, dp1[121] = {0};
+    for (int j = 0; j <= lb; j++) dp0[j] = j;
+    for (int i = 1; i <= la; i++) {
+        dp1[0] = i;
+        for (int j = 1; j <= lb; j++) {
+            int sub = dp0[j - 1] + (a[i - 1] == b[j - 1] ? 0 : 1);
+            int del = dp0[j] + 1, ins = dp1[j - 1] + 1;
+            dp1[j] = sub < del ? (sub < ins ? sub : ins) : (del < ins ? del : ins);
+        }
+        memcpy(dp0, dp1, (size_t)(lb + 1) * sizeof(int));
+    }
+    return dp0[lb];
+}
+
+static int align_committed_words(const conch_t* c, const conch_word_t* W, int M) {
+    if (c->n_committed <= 0 || M <= 0) return 0;
+    int check_n = c->n_committed < 4 ? c->n_committed : 4;
+    if (M >= c->n_committed) {
+        bool fast_ok = true;
+        for (int k = c->n_committed - check_n; k < c->n_committed; k++) {
+            char na[128] = "", nb[128] = "";
+            int pa = 0, pb = 0;
+            norm_word_append(c->committed_words[k], na, &pa, sizeof(na));
+            norm_word_append(W[k].text, nb, &pb, sizeof(nb));
+            if (strcmp(na, nb) != 0) { fast_ok = false; break; }
+        }
+        if (fast_ok) return c->n_committed;
+    }
+
+    int c0 = c->n_committed > 6 ? (c->n_committed - 6) : 0;
+    char s_comm[128] = "";
+    int sc_pos = 0;
+    for (int k = c0; k < c->n_committed; k++) {
+        norm_word_append(c->committed_words[k], s_comm, &sc_pos, sizeof(s_comm));
+    }
+
+    int s = 0;
+    if (c0 > 0) {
+        int s_lo = c0 > 2 ? c0 - 2 : 0;
+        int s_hi = c0 + 2 < M ? c0 + 2 : M;
+        int best_dist = 1 << 30;
+        int32_t f_ref = c->committed_frames[c0 - 1];
+        for (int cs = s_lo; cs <= s_hi; cs++) {
+            int32_t ef = (cs > 0) ? W[cs - 1].end_frame : -1;
+            int fd = abs((int)ef - (int)f_ref);
+            if (fd < best_dist || (fd == best_dist && cs == c0)) { best_dist = fd; s = cs; }
+        }
+    }
+
+    int target_frame = c->committed_frames[c->n_committed - 1];
+    int e_max = s + (c->n_committed - c0) + 3;
+    if (e_max > M) e_max = M;
+    int best_e = s, best_cost = 1 << 30;
+    for (int e = s; e <= e_max; e++) {
+        char s_cand[128] = "";
+        int pos = 0;
+        for (int k = s; k < e; k++) norm_word_append(W[k].text, s_cand, &pos, sizeof(s_cand));
+        int d = edit_dist_str(s_comm, sc_pos, s_cand, pos);
+        int ef = (e > s) ? W[e - 1].end_frame : ((s > 0) ? W[s - 1].end_frame : -1);
+        int fd = abs(ef - target_frame);
+        int cost = d * 10 + fd * 18;
+        if (cost < best_cost) { best_cost = cost; best_e = e; }
+    }
+    while (best_e < M && W[best_e].start_frame <= target_frame && W[best_e].end_frame <= target_frame + 2) {
+        best_e++;
+    }
+    return best_e;
+}
+
+static void emit_words_from_beam(conch_t* c, const conch_beam_t* b,
+                                  const float* ac_feats, int ac_rows,
+                                  int T1, int L, bool is_pass2, bool is_pause, bool is_flush) {
+    int K = b->n_hyps > 8 ? 8 : b->n_hyps;
+    if (K <= 0) return;
+
+    int len0 = conch_beam_node_len(b, 0);
+    int32_t st_ids0[512], st_frm0[512];
+    conch_word_t st_W0[512];
+    int32_t* ids0 = (len0 <= 512) ? st_ids0 : (int32_t*)malloc((size_t)len0 * sizeof(int32_t));
+    int32_t* frm0 = (len0 <= 512) ? st_frm0 : (int32_t*)malloc((size_t)len0 * sizeof(int32_t));
+    conch_word_t* W0 = (len0 + 2 <= 512) ? st_W0 : (conch_word_t*)malloc((size_t)(len0 + 2) * sizeof(conch_word_t));
+
+    int n0 = (ids0 && frm0 && len0 > 0) ? conch_beam_get_tokens_timed(b, 0, ids0, frm0, len0) : 0;
+    int M0 = (W0 && n0 > 0) ? conch_vocab_segment_words(&c->vocab, ids0, frm0, n0,
+                                                         c->cfg.spoken_punct, (is_pause || is_flush), W0, len0 + 2) : 0;
+    int start0 = align_committed_words(c, W0, M0);
+    int pause_age = (L > 8) ? L : 8;
+    int blank_run = is_pass2 ? c->p2_blank_run : c->p1_blank_run;
+    bool tail_pause = is_pause || is_flush ||
+        (M0 > start0 && blank_run >= 8 && ((T1 - 1) - W0[M0 - 1].end_frame) >= pause_age);
+    if (tail_pause && M0 > 0) W0[M0 - 1].complete = true;
+
+    int last_ready0 = -1;
+    for (int w = start0; w < M0; w++) {
+        if (!W0[w].complete) break;
+        if (!is_pause && !is_flush && !(tail_pause && w == M0 - 1) && ((T1 - 1) - W0[w].end_frame) < L) break;
+        last_ready0 = w;
+    }
+    c->has_uncommitted_tail = (M0 > start0);
+
+    if (last_ready0 >= start0) {
+        conch_word_t* W = W0;
+        int M = M0, start_w = start0;
+        conch_word_t* W_alt = NULL;
+        int32_t* seqs[8] = { ids0 };
+        int32_t* frms[8] = { frm0 };
+        int lens[8] = { n0 };
+        int k_alloc = 1;
+
+        if ((is_flush || c->cfg.word_lm_rescore) && c->cfg.use_rescore && K > 1 && (!is_pass2 || (ac_feats && ac_rows > 0))) {
+            const int32_t* ptrs[8] = { ids0 };
+            float tot[8] = { b->hyps[0].score };
+            for (int i = 1; i < K; i++) {
+                int len = conch_beam_node_len(b, i);
+                seqs[i] = (int32_t*)malloc((size_t)(len > 0 ? len : 1) * sizeof(int32_t));
+                frms[i] = (int32_t*)malloc((size_t)(len > 0 ? len : 1) * sizeof(int32_t));
+                if (seqs[i] && frms[i] && len > 0) {
+                    lens[i] = conch_beam_get_tokens_timed(b, i, seqs[i], frms[i], len);
+                }
+                ptrs[i] = seqs[i];
+                tot[i] = b->hyps[i].score;
+                k_alloc = i + 1;
+            }
+            float ac_sc[8], lm_sc[8];
+            if (conch_engine_rescore_opts(c->eng, ac_feats, ac_rows, ptrs, lens, K,
+                                          is_pass2, true, ac_sc, lm_sc) == 0) {
+                for (int i = 0; i < K; i++) tot[i] += c->cfg.ac_weight * ac_sc[i] + c->cfg.lm_weight * lm_sc[i];
+            }
+            int best = 0;
+            for (int i = 1; i < K; i++) if (tot[i] > tot[best]) best = i;
+            if (best != 0) {
+                int wcap = lens[best] + 2;
+                W_alt = (conch_word_t*)malloc((size_t)wcap * sizeof(conch_word_t));
+                if (W_alt) {
+                    W = W_alt;
+                    M = conch_vocab_segment_words(&c->vocab, seqs[best], frms[best], lens[best],
+                                                  c->cfg.spoken_punct, (is_pause || is_flush), W, wcap);
+                    start_w = align_committed_words(c, W, M);
+                    if (tail_pause && M > 0) W[M - 1].complete = true;
+                }
+            }
+        }
+
+        int emitted_to = start_w;
+        for (int w = start_w; w < M; w++) {
+            if (!W[w].complete) break;
+            if (!is_pause && !is_flush && !(tail_pause && w == M - 1) && ((T1 - 1) - W[w].end_frame) < L) break;
+            if (W[w].text[0]) {
+                push_committed_word(c, W[w].text, W[w].end_frame);
+                c->cfg.word_cb(c->cfg.word_ctx, W[w].text, is_pass2);
+            }
+            emitted_to = w + 1;
+        }
+        c->has_uncommitted_tail = (emitted_to < M);
+        free(W_alt);
+        for (int i = 1; i < k_alloc; i++) { free(seqs[i]); free(frms[i]); }
+    }
+
+    if (ids0 != st_ids0) free(ids0);
+    if (frm0 != st_frm0) free(frm0);
+    if (W0 != st_W0) free(W0);
+}
+
+static int commit_words_step(conch_t* c, bool is_pause, bool is_flush) {
+    if (!c->cfg.word_stream || !c->cfg.word_cb) return 0;
+    int L = c->cfg.word_lookahead;
+    if (c->cfg.word_pass == 1) {
+        if (c->p1_frames == 0) return 0;
+        emit_words_from_beam(c, &c->beam1, c->ef1_hist.data, c->ef1_hist.rows,
+                             c->p1_frames, L, false, is_pause, is_flush);
+        return 0;
+    }
+
+    if (c->ef1_hist.rows == 0) return 0;
+    int T1 = c->ef1_hist.rows;
+    if (!is_pause && !is_flush) {
+        if (L >= LOOKAHEAD_FRAMES) {
+            if (c->casc_frames.rows <= c->last_eval_casc_rows && !(c->p2_blank_run >= 8 && c->p2_blank_run < 12 && c->has_uncommitted_tail)) return 0;
+        } else {
+            bool trigger = (c->casc_frames.rows > c->last_eval_casc_rows) || (c->p2_blank_run >= 8 && c->p2_blank_run < 12 && c->has_uncommitted_tail);
+            if (!trigger) {
+                int p1_len = conch_beam_node_len(&c->beam1, 0);
+                if (p1_len > 0) {
+                    int32_t st_i[512], st_f[512];
+                    conch_word_t st_w[512];
+                    int32_t* p1_ids = (p1_len <= 512) ? st_i : (int32_t*)malloc((size_t)p1_len * sizeof(int32_t));
+                    int32_t* p1_frm = (p1_len <= 512) ? st_f : (int32_t*)malloc((size_t)p1_len * sizeof(int32_t));
+                    conch_word_t* p1w = (p1_len + 1 <= 512) ? st_w : (conch_word_t*)malloc((size_t)(p1_len + 1) * sizeof(conch_word_t));
+                    if (p1_ids && p1_frm && p1w) {
+                        int n1 = conch_beam_get_tokens_timed(&c->beam1, 0, p1_ids, p1_frm, p1_len);
+                        int nw1 = conch_vocab_segment_words(&c->vocab, p1_ids, p1_frm, n1, c->cfg.spoken_punct, false, p1w, p1_len + 1);
+                        int ready1 = 0;
+                        for (int w = 0; w < nw1; w++) {
+                            if (p1w[w].complete && ((T1 - 1) - p1w[w].end_frame) >= L) ready1 = w + 1;
+                            else break;
+                        }
+                        if (ready1 > c->last_burst_p1_nw) { trigger = true; c->last_burst_p1_nw = ready1; }
+                        else if ((nw1 > c->n_committed || c->has_uncommitted_tail) && (T1 - c->last_eval_ef1_rows >= 10)) trigger = true;
+                    }
+                    if (p1_ids != st_i) free(p1_ids);
+                    if (p1_frm != st_f) free(p1_frm);
+                    if (p1w != st_w) free(p1w);
+                } else if (c->has_uncommitted_tail && (T1 - c->last_eval_ef1_rows >= 10)) {
+                    trigger = true;
+                }
+            }
+            if (!trigger) return 0;
+        }
+    }
+
+    bool did_snap = false;
+    int snap_pend_len = 0, snap_casc_seen = 0, snap_casc_rows = 0;
+    if (!is_flush && (L < LOOKAHEAD_FRAMES || is_pause || (c->p2_blank_run >= 8 && c->p2_blank_run < 12)) && c->snap_casc_state) {
+        if (ensure_scratch(c, 64) != 0) return -1;
+        if (conch_engine_casc_save(c->eng, c->snap_casc_state, c->snap_casc_pend, &snap_pend_len) != 0) return -1;
+        if (conch_beam_save(&c->beam2, &c->snap_beam2) != 0) return -1;
+        snap_casc_seen = c->casc_seen; snap_casc_rows = c->casc_frames.rows; did_snap = true;
+
+        float zeros[LOOKAHEAD_FRAMES * 384];
+        memset(zeros, 0, sizeof(zeros));
+        int nz = conch_engine_casc_step(c->eng, zeros, LOOKAHEAD_FRAMES, c->scratch_cf);
+        int nf = (nz >= 0 && consume_cascaded(c, c->scratch_cf, nz) == 0) ? conch_engine_casc_flush(c->eng, c->scratch_cf) : -1;
+        if (nf < 0 || consume_cascaded(c, c->scratch_cf, nf) != 0) {
+            conch_engine_casc_restore(c->eng, c->snap_casc_state, c->snap_casc_pend, snap_pend_len);
+            conch_beam_restore(&c->beam2, &c->snap_beam2);
+            c->casc_seen = snap_casc_seen; c->casc_frames.rows = snap_casc_rows;
+            return -1;
+        }
+    }
+
+    emit_words_from_beam(c, &c->beam2, c->casc_frames.data, c->casc_frames.rows,
+                         T1, L, true, is_pause, is_flush);
+
+    if (did_snap) {
+        conch_engine_casc_restore(c->eng, c->snap_casc_state, c->snap_casc_pend, snap_pend_len);
+        conch_beam_restore(&c->beam2, &c->snap_beam2);
+        c->casc_seen = snap_casc_seen; c->casc_frames.rows = snap_casc_rows;
+    }
+    c->last_eval_ef1_rows = T1;
+    c->last_eval_casc_rows = c->casc_frames.rows;
     return 0;
 }
 
@@ -414,21 +752,34 @@ int conch_accept_pcm_f32_gated(conch_t* c, const float* pcm, int n_samples, bool
         if (n_ef1 > 0) {
             updated = 1;
             if (conch_beam_step_frames(&c->beam1, c->scratch_ef1, n_ef1) != 0) return -1;
+            c->p1_frames += n_ef1;
+            int cur_p1_len = conch_beam_node_len(&c->beam1, 0);
+            if (cur_p1_len > c->p1_last_node_len) {
+                c->p1_last_node_len = cur_p1_len;
+                c->p1_blank_run = 0;
+            } else {
+                c->p1_blank_run += n_ef1;
+            }
             if (c->cfg.mode == CONCH_MODE_NATCON) {
                 int32_t ct, pt; conch_beam_best_state(&c->beam1, &ct, &pt);
                 if (conch_engine_joint_aux(c->eng, c->scratch_ef1 + (size_t)(n_ef1 - 1) * 384, ct, pt, c->last_aux) == 0) c->has_aux = true;
             }
-            if (!run_pass2) {
+            bool want_pass2 = run_pass2 && !(c->cfg.word_stream && c->cfg.word_pass == 1);
+            if (!want_pass2 || (c->cfg.word_stream && c->cfg.word_pass == 2)) {
                 if (fmat_append(&c->ef1_hist, c->scratch_ef1, n_ef1) != 0) return -1;
-            } else {
+            }
+            if (want_pass2) {
                 c->pass2_ran_live = true;
                 int n_cf = conch_engine_casc_step(c->eng, c->scratch_ef1, n_ef1, c->scratch_cf);
                 if (n_cf < 0 || consume_cascaded(c, c->scratch_cf, n_cf) != 0) return -1;
             }
+            if (c->cfg.word_stream) {
+                if (commit_words_step(c, false, false) != 0) return -1;
+            }
         }
     }
 
-    if (updated) {
+    if (updated && !c->cfg.word_stream) {
         if (out_p1 && p1_cap) decode_best(&c->beam1, &c->vocab, c->cfg.spoken_punct, out_p1, p1_cap);
         if (out_p2 && p2_cap) {
             if (run_pass2) decode_best(&c->beam2, &c->vocab, c->cfg.spoken_punct, out_p2, p2_cap);
@@ -548,16 +899,20 @@ int conch_flush(conch_t* c, conch_result_t* out) {
     }
     if (n_ef1_tail > 0) {
         if (conch_beam_step_frames(&c->beam1, ef1_tail, n_ef1_tail) != 0) return -1;
+        c->p1_frames += n_ef1_tail;
         if (c->cfg.mode == CONCH_MODE_NATCON) {
             int32_t ct, pt; conch_beam_best_state(&c->beam1, &ct, &pt);
             if (conch_engine_joint_aux(c->eng, ef1_tail + (size_t)(n_ef1_tail - 1) * 384, ct, pt, c->last_aux) == 0) c->has_aux = true;
         }
-        if (!c->pass2_ran_live && fmat_append(&c->ef1_hist, ef1_tail, n_ef1_tail) != 0) return -1;
+        if ((!c->pass2_ran_live || (c->cfg.word_stream && c->cfg.word_pass == 1)) &&
+            fmat_append(&c->ef1_hist, ef1_tail, n_ef1_tail) != 0) return -1;
     }
 
     float flush_zeros[LOOKAHEAD_FRAMES * 384];
     memset(flush_zeros, 0, sizeof(flush_zeros));
-    if (c->pass2_ran_live) {
+    if (c->cfg.word_stream && c->cfg.word_pass == 1) {
+        /* Pass-1 lowest-latency mode skips Pass-2 cascaded encoder */
+    } else if (c->pass2_ran_live) {
         int max_out = n_ef1_tail + LOOKAHEAD_FRAMES + 32;
         if (ensure_scratch(c, max_out) != 0) return -1;
         if (n_ef1_tail > 0) { int nc = conch_engine_casc_step(c->eng, ef1_tail, n_ef1_tail, c->scratch_cf); if (nc < 0 || consume_cascaded(c, c->scratch_cf, nc) != 0) return -1; }
@@ -572,6 +927,10 @@ int conch_flush(conch_t* c, conch_result_t* out) {
         if (nc < 0 || consume_cascaded(c, c->scratch_cf, nc) != 0) return -1;
         int nf = conch_engine_casc_flush(c->eng, c->scratch_cf);
         if (nf < 0 || consume_cascaded(c, c->scratch_cf, nf) != 0) return -1;
+    }
+
+    if (c->cfg.word_stream) {
+        commit_words_step(c, true, true);
     }
 
     char p1_buf[TEXT_BUF_CAP], p2_buf[TEXT_BUF_CAP], fin_buf[TEXT_BUF_CAP];
@@ -653,4 +1012,40 @@ void conch_result_free(conch_result_t* res) {
 
 void conch_ep_probs(const conch_t* c, float out_probs4[4]) {
     memcpy(out_probs4, c->ep_probs, sizeof(c->ep_probs));
+}
+
+int conch_pause_burst(conch_t* c) {
+    if (!c || !c->cfg.word_stream) return 0;
+    return commit_words_step(c, true, false);
+}
+
+bool conch_has_uncommitted(const conch_t* c) {
+    return c ? c->has_uncommitted_tail : false;
+}
+
+bool conch_can_soft_reset(const conch_t* c, int min_blank_frames, int min_hist_frames) {
+    if (!c) return false;
+    return c->p1_blank_run >= min_blank_frames && c->p1_frames >= min_hist_frames && !c->has_uncommitted_tail;
+}
+
+void conch_soft_reset(conch_t* c) {
+    if (!c) return;
+    c->dsp.has_norm_prev = false;
+    conch_engine_reset_asr(c->eng);
+    conch_beam_reset(&c->beam1);
+    conch_beam_reset(&c->beam2);
+    clear_committed_words(c);
+    c->pass2_ran_live = false;
+    c->casc_seen = 0;
+    c->ef1_hist.rows = 0;
+    c->casc_frames.rows = 0;
+    c->p1_last_node_len = 0;
+    c->p1_blank_run = 0;
+    c->p2_last_node_len = 0;
+    c->p2_blank_run = 0;
+    c->last_eval_ef1_rows = 0;
+    c->last_eval_casc_rows = 0;
+    c->last_burst_p1_nw = 0;
+    c->p1_frames = 0;
+    c->has_uncommitted_tail = false;
 }

@@ -2146,7 +2146,8 @@ struct conch_engine {
     conch_pool_t* pool;
 
     rt_graph_t enc1, casc;
-    rt_graph_t dec1, joint1;
+    rt_graph_t dec1, joint1, prior1;
+    bool has_prior1;
     rt_graph_t dec2, joint2, prior2;
     fast_joint_t fjoint1, fjoint2;
 
@@ -2348,6 +2349,8 @@ conch_engine_t* conch_engine_create(const conch_engine_opts_t* opts) {
 
     fast_joint_init(&e->fjoint1, &e->joint1, e->pool);
     fast_joint_init(&e->fjoint2, &e->joint2, e->pool);
+    e->has_prior1 = (load_graph_by_name(e->map_base, e->map_size, blobs, ghdrs, n_graphs,
+                                        "prior1", 1, 0, NULL, &e->prior1) == 0);
 
     if (opts->use_joint_aux) {
         e->has_joint_aux = (load_graph_by_name(e->map_base, e->map_size, blobs, ghdrs, n_graphs,
@@ -2437,6 +2440,7 @@ void conch_engine_destroy(conch_engine_t* e) {
     fast_joint_free(&e->fjoint2);
     free_graph(&e->enc1); free_graph(&e->casc);
     free_graph(&e->dec1); free_graph(&e->joint1);
+    if (e->has_prior1) free_graph(&e->prior1);
     free_graph(&e->dec2); free_graph(&e->joint2); free_graph(&e->prior2);
     if (e->has_joint_aux) free_graph(&e->joint_aux);
     if (e->has_enhancer) free_graph(&e->enhancer);
@@ -2884,6 +2888,39 @@ int conch_engine_casc_flush(conch_engine_t* e, float* out_384) {
     return graph_flush(&e->casc, out_384);
 }
 
+size_t conch_engine_casc_state_bytes(const conch_engine_t* e) {
+    return e ? (size_t)e->casc.hdr.state_arena_bytes : 0;
+}
+
+int conch_engine_casc_save(const conch_engine_t* e, void* state_buf, float* pend_buf, int* out_pend_len) {
+    if (!e || !state_buf) return -1;
+    memcpy(state_buf, e->casc.state_arena, e->casc.hdr.state_arena_bytes);
+    if (out_pend_len) *out_pend_len = e->casc.pending_len;
+    if (pend_buf && e->casc.pending_len > 0 && e->casc.pending) {
+        memcpy(pend_buf, e->casc.pending, (size_t)e->casc.pending_len * (size_t)e->casc.in_dim * sizeof(float));
+    }
+    return 0;
+}
+
+int conch_engine_casc_restore(conch_engine_t* e, const void* state_buf, const float* pend_buf, int pend_len) {
+    if (!e || !state_buf) return -1;
+    memcpy(e->casc.state_arena, state_buf, e->casc.hdr.state_arena_bytes);
+    e->casc.pending_len = pend_len;
+    if (pend_len > 0 && pend_buf && e->casc.pending) {
+        memcpy(e->casc.pending, pend_buf, (size_t)pend_len * (size_t)e->casc.in_dim * sizeof(float));
+    }
+    e->fjoint2.has_last_enc = false;
+    return 0;
+}
+
+void conch_engine_reset_asr(conch_engine_t* e) {
+    if (!e) return;
+    graph_reset(&e->enc1);
+    graph_reset(&e->casc);
+    e->fjoint1.has_last_enc = false;
+    e->fjoint2.has_last_enc = false;
+}
+
 static int run_dec_g(rt_graph_t* d, int32_t curr, int32_t prev, float* out_dec320) {
     memcpy(d->t[d->in_tids[0]].data, &curr, sizeof(int32_t));
     memcpy(d->t[d->in_tids[1]].data, &prev, sizeof(int32_t));
@@ -2941,6 +2978,18 @@ int conch_engine_joint2_batch(void* ctx, const float* enc384, const float* const
     return 0;
 }
 
+bool conch_engine_has_prior1(const conch_engine_t* e) { return e && e->has_prior1; }
+
+int conch_engine_prior1(void* ctx, const float* dec320, float* out_prior4095) {
+    conch_engine_t* e = (conch_engine_t*)ctx;
+    if (!e->has_prior1) return -1;
+    rt_graph_t* p = &e->prior1;
+    memcpy(p->t[p->in_tids[0]].data, dec320, 320 * sizeof(float));
+    if (exec_graph(p) != 0) return -1;
+    memcpy(out_prior4095, p->t[p->out_tids[0]].data, 4095 * sizeof(float));
+    return 0;
+}
+
 int conch_engine_prior2(void* ctx, const float* dec320, float* out_prior4095) {
     rt_graph_t* p = &((conch_engine_t*)ctx)->prior2;
     memcpy(p->t[p->in_tids[0]].data, dec320, 320 * sizeof(float));
@@ -2956,13 +3005,14 @@ int conch_engine_joint_aux(conch_engine_t* e, const float* enc384, int32_t curr,
     return run_joint_g(&e->joint_aux, enc384, dv, out4, 4);
 }
 
-int conch_engine_rescore(conch_engine_t* e, const float* casc_seq, int T,
-                         const int32_t* const* cands, const int* cand_lens, int K,
-                         float* out_ac_scores, float* out_lm_scores) {
+int conch_engine_rescore_opts(conch_engine_t* e, const float* casc_seq, int T,
+                              const int32_t* const* cands, const int* cand_lens, int K,
+                              bool use_ac, bool use_lm,
+                              float* out_ac_scores, float* out_lm_scores) {
     for (int i = 0; i < K; i++) { out_ac_scores[i] = 0.0f; out_lm_scores[i] = 0.0f; }
     if (K <= 0) return 0;
 
-    if (e->has_rescore_ac && T > 0) {
+    if (use_ac && e->has_rescore_ac && T > 0 && T <= 500) {
         int L = 1;
         for (int i = 0; i < K; i++) { int l = cand_lens[i] + 1; if (l > L) L = l; }
         rt_graph_t* g = &e->rescore_ac;
@@ -2994,24 +3044,31 @@ int conch_engine_rescore(conch_engine_t* e, const float* casc_seq, int T,
         }
     }
 
-    if (e->has_rescore_lm) {
+    if (use_lm && e->has_rescore_lm) {
         rt_graph_t* g = &e->rescore_lm;
         int k_eval = K > 8 ? 8 : K;
+        int max_len = 0;
+        for (int i = 0; i < k_eval; i++) if (cand_lens[i] > max_len) max_len = cand_lens[i];
+        int win_start = (max_len > 31) ? (max_len - 31) : 0;
         for (uint16_t idx = 0; idx < g->hdr.num_inputs; idx++) {
             rt_tensor_t* ti = &g->t[g->in_tids[idx]];
             if (ti->dtype == DT_BOOL) {
                 uint8_t* pad = (uint8_t*)ti->data;
                 memset(pad, 1, 8 * 32);
                 for (int i = 0; i < k_eval; i++) {
-                    int n = cand_lens[i] > 32 ? 32 : cand_lens[i];
+                    int off = (cand_lens[i] > win_start) ? win_start : 0;
+                    int n = cand_lens[i] - off;
+                    if (n > 31) n = 31;
                     if (n > 0) memset(&pad[i * 32], 0, (size_t)n);
                 }
             } else {
                 int32_t* lbl = (int32_t*)ti->data;
                 memset(lbl, 0, 8 * 32 * sizeof(int32_t));
                 for (int i = 0; i < k_eval; i++) {
-                    int n = cand_lens[i] > 32 ? 32 : cand_lens[i];
-                    if (n > 0) memcpy(&lbl[i * 32], cands[i], (size_t)n * sizeof(int32_t));
+                    int off = (cand_lens[i] > win_start) ? win_start : 0;
+                    int n = cand_lens[i] - off;
+                    if (n > 31) { off += (n - 31); n = 31; }
+                    if (n > 0) memcpy(&lbl[i * 32], cands[i] + off, (size_t)n * sizeof(int32_t));
                 }
             }
         }
@@ -3031,4 +3088,10 @@ int conch_engine_rescore(conch_engine_t* e, const float* casc_seq, int T,
         }
     }
     return 0;
+}
+
+int conch_engine_rescore(conch_engine_t* e, const float* casc_seq, int T,
+                         const int32_t* const* cands, const int* cand_lens, int K,
+                         float* out_ac_scores, float* out_lm_scores) {
+    return conch_engine_rescore_opts(e, casc_seq, T, cands, cand_lens, K, true, true, out_ac_scores, out_lm_scores);
 }

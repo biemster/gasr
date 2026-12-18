@@ -3,6 +3,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <stddef.h>
 
 typedef struct conch_engine conch_engine_t;
 
@@ -67,6 +68,10 @@ int conch_engine_enc1_step(conch_engine_t* e, const float* feat1024, int n_frame
 int conch_engine_enc1_flush(conch_engine_t* e, float* out_384);
 int conch_engine_casc_step(conch_engine_t* e, const float* enc384, int n_frames, float* out_384);
 int conch_engine_casc_flush(conch_engine_t* e, float* out_384);
+size_t conch_engine_casc_state_bytes(const conch_engine_t* e);
+int conch_engine_casc_save(const conch_engine_t* e, void* state_buf, float* pend_buf, int* out_pend_len);
+int conch_engine_casc_restore(conch_engine_t* e, const void* state_buf, const float* pend_buf, int pend_len);
+void conch_engine_reset_asr(conch_engine_t* e);
 
 /* HAT Beam Decoder / Joint / Prior */
 bool conch_engine_joint_returns_log(const conch_engine_t* e);
@@ -76,6 +81,8 @@ int conch_engine_joint1_batch(void* ctx, const float* enc384, const float* const
 int conch_engine_dec2(void* ctx, int32_t curr, int32_t prev, float* out_dec320);
 int conch_engine_joint2(void* ctx, const float* enc384, const float* dec320, float* out_probs4096);
 int conch_engine_joint2_batch(void* ctx, const float* enc384, const float* const* dec_vecs, int n_batch, float* out_probs_flat);
+bool conch_engine_has_prior1(const conch_engine_t* e);
+int conch_engine_prior1(void* ctx, const float* dec320, float* out_prior4095);
 int conch_engine_prior2(void* ctx, const float* dec320, float* out_prior4095);
 
 /* Auxiliary Joint + Rescorers */
@@ -83,5 +90,9 @@ int conch_engine_joint_aux(conch_engine_t* e, const float* enc384, int32_t curr,
 int conch_engine_rescore(conch_engine_t* e, const float* casc_seq, int T,
                          const int32_t* const* cands, const int* cand_lens, int K,
                          float* out_ac_scores, float* out_lm_scores);
+int conch_engine_rescore_opts(conch_engine_t* e, const float* casc_seq, int T,
+                              const int32_t* const* cands, const int* cand_lens, int K,
+                              bool use_ac, bool use_lm,
+                              float* out_ac_scores, float* out_lm_scores);
 
 #endif
